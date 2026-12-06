@@ -534,3 +534,29 @@ def test_fanout_spreads_across_cards_and_auto_sizes_concurrency(tmp_path: Path, 
     assert sc["concurrency"] == 48  # Auto-sized from 4 cards (72 slots -> capped at 48)
     cards_assigned = {j["card_id"] for j in sc["jobs"]}
     assert len(cards_assigned) == 4, f"Expected all 4 cards assigned in fanout, got {cards_assigned}"
+
+
+def test_inline_verifier_pid_reconcile_and_canonical_lane8() -> None:
+    import os
+
+    # Inline verifier (pid=None) under a live parent PID must NOT be falsely marked error!
+    all_jobs = {
+        "sub-parent": {"job_id": "sub-parent", "status": "running", "pid": os.getpid()},
+        "sub-ver": {
+            "job_id": "sub-ver",
+            "parent_job_id": "sub-parent",
+            "status": "running",
+            "pid": None,
+            "started_epoch": 1.0,
+        },
+    }
+    rec = srv._reconcile_job_record(all_jobs["sub-ver"], all_jobs=all_jobs)
+    assert rec["status"] == "running"
+    assert rec["alive"] is True
+
+    # Canonical lane8 collapses 8-char, 12-char, and 36-char UUIDs into ONE lane8 bucket
+    l1, full1 = srv._canonicalize_agy_lane("1132201c", "1132201c-7bda-4fed-a2bf-c278e4423045")
+    l2, full2 = srv._canonicalize_agy_lane("1132201c-7bda-4fed-a2bf-c278e4423045", None)
+    assert l1 == "1132201c" and l2 == "1132201c"
+    assert full1 == "1132201c-7bda-4fed-a2bf-c278e4423045"
+    assert full2 == "1132201c-7bda-4fed-a2bf-c278e4423045"

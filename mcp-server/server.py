@@ -640,8 +640,37 @@ def _last_nonempty_lines(path: Path, count: int = 3, max_bytes: int = 16384) -> 
         return []
 
 
-def _reconcile_job_record(job: Dict[str, Any], persist_updates: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """Reconcile a job dict against live PID, meta file, and log file."""
+def _canonicalize_agy_lane(
+    parent_lane: Optional[str],
+    env_conv_id: Optional[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Return `(canonical_lane8, full_conv_id)` preventing split-brain 8-char vs 36-char lane buckets."""
+    raw = (str(parent_lane or "").strip() or str(env_conv_id or "").strip())
+    if not raw:
+        return None, None
+    # Match UUID / hex prefix (e.g. `1132201c`, `1132201c-7bd`, or full 36-char UUID)
+    m = re.match(r"^([0-9a-f]{8})(?:-[0-9a-f-]*)?$", raw, re.I)
+    if not m:
+        return raw, raw
+    lane8 = m.group(1).lower()
+    full_id: Optional[str] = raw.lower() if len(raw) >= 32 else None
+    if full_id is None and env_conv_id and str(env_conv_id).lower().startswith(lane8) and len(str(env_conv_id)) >= 32:
+        full_id = str(env_conv_id).strip().lower()
+    if full_id is None:
+        brain_root = Path.home() / ".gemini" / "antigravity" / "brain"
+        if brain_root.is_dir():
+            matches = sorted(p.name for p in brain_root.glob(f"{lane8}*") if p.is_dir())
+            if len(matches) == 1:
+                full_id = matches[0]
+    return lane8, (full_id or lane8)
+
+
+def _reconcile_job_record(
+    job: Dict[str, Any],
+    persist_updates: Optional[Dict[str, Dict[str, Any]]] = None,
+    all_jobs: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Reconcile a job dict against live PID, parent inline PID, meta file, and log file."""
     j = dict(job)
     job_id = str(j.get("job_id") or "")
     status = str(j.get("status") or "unknown")
@@ -664,6 +693,17 @@ def _reconcile_job_record(job: Dict[str, Any], persist_updates: Optional[Dict[st
                 pass
 
     alive = _pid_alive(pid) if status == "running" else False
+    # Inline children (e.g. verify=True cross-card verifier running inside parent PID) may briefly
+    # have pid=None before registering os.getpid(): check parent_job_id's live PID before marking dead!
+    if status == "running" and not alive and pid is None:
+        pjid = str(j.get("parent_job_id") or "").strip()
+        if pjid and isinstance(all_jobs, dict):
+            pjob = all_jobs.get(pjid)
+            if isinstance(pjob, dict) and _pid_alive(pjob.get("pid")):
+                alive = True
+        # Also allow a brief 3s startup grace window before pid is written to jobs.json
+        if not alive and j.get("started_epoch") and (time.time() - float(j["started_epoch"])) < 3.0:
+            alive = True
     if status == "running" and not alive:
         # Process exited before/without meta update or cancel won the race
         if cancel_marker.is_file():
@@ -715,7 +755,7 @@ def _reconcile_all_jobs(
             continue
         if batch_id and job.get("batch_id") != batch_id:
             continue
-        rj = _reconcile_job_record(job, persist_updates=updates)
+        rj = _reconcile_job_record(job, persist_updates=updates, all_jobs=raw_jobs)
         if not include_finished and rj.get("status") in TERMINAL_STATUSES:
             continue
         reconciled.append(rj)
@@ -888,6 +928,13 @@ def _append_completion_receipt(spec: Dict[str, Any], result_meta: Dict[str, Any]
                 )
                 with AGY_INBOX_PATH.open("a", encoding="utf-8") as inf:
                     inf.write(inbox_line)
+                # Direct per-conversation AGY delivery: append to `<brain>/<full_conv_id>/LOCAL_SWARM_UPDATES.md`
+                full_conv = str(spec.get("parent_conv_id") or "").strip()
+                if full_conv and len(full_conv) >= 32:
+                    conv_dir = Path.home() / ".gemini" / "antigravity" / "brain" / full_conv
+                    if conv_dir.is_dir():
+                        with (conv_dir / "LOCAL_SWARM_UPDATES.md").open("a", encoding="utf-8") as cf_conv:
+                            cf_conv.write(inbox_line)
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
     except Exception:
@@ -1499,6 +1546,21 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     tool_leak_recovered = False
     reported_child_ids: set[str] = set()
 
+    # Stamp live runner PID immediately (crucial for inline verify=True children spawned with launch_detached=False!)
+    cur_pid = os.getpid()
+    try:
+        cur_pgid = os.getpgrp()
+    except OSError:
+        cur_pgid = cur_pid
+
+    def _stamp_inline_pid(data: Dict[str, Any]) -> None:
+        cur = (data.get("jobs") or {}).get(job_id)
+        if isinstance(cur, dict) and cur.get("pid") is None and cur.get("status") not in TERMINAL_STATUSES:
+            cur["pid"] = cur_pid
+            cur["pgid"] = cur_pgid
+
+    _mutate_jobs(_stamp_inline_pid)
+
     git_before: Optional[Dict[str, str]] = None
     if not read_only:
         git_before = _git_status_snapshot(work_dir)
@@ -2076,8 +2138,7 @@ def _spawn_job_record_and_spec(
         session_path = str(SESSIONS_DIR / f"{job_id}.jsonl")
 
     env_conv_id = str(os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip() or None
-    eff_parent_lane = str(parent_lane or "").strip() or None
-    eff_parent_conv = eff_parent_lane or env_conv_id
+    eff_parent_lane, eff_parent_conv = _canonicalize_agy_lane(parent_lane, env_conv_id)
 
     prompt = _build_worker_prompt(task, role, files=files, prior_turns=prior_turns, done_check=done_check)
     if eff_mode == "orchestrate" and not prior_turns:
