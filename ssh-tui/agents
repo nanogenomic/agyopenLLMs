@@ -1,0 +1,2198 @@
+#!/usr/bin/env python3
+"""
+agents — Freestanding AGY-App-Grade SSH Terminal Browser & CLI for Local Agents (V3).
+
+Pure raw-terminal ANSI + SGR 1006/1002 mouse + event-driven select() (zero ncurses bugs):
+  - Works seamlessly at 224+ column widths (tmux-256color / xterm-256color)
+  - Supports CSI & SS3 arrow keys, SGR 1006 mouse wheel, click, and scrollbar drag
+  - <2% idle CPU (event-driven select() + cached line wrapping)
+  - Consolidated Outputs feed + By AGY Lane tree + stable row_key selection (never jumps on refresh)
+  - Starts at latest outputs (bottom, follow=True); pauses cleanly when you scroll up
+  - Coalesced 1-line dim tool_batch chips when Tool=off (zero yellow wall!)
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import importlib.machinery
+import importlib.util
+import json
+import locale
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import textwrap
+import threading
+import time
+import tty
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_UI_URL = os.environ.get("LOCAL_SWARM_UI_URL", "http://127.0.0.1:8791").rstrip("/")
+LOCAL_SWARM_UI_BIN = Path(os.environ.get("LOCAL_SWARM_UI_BIN", str(Path.home() / ".local/bin/local-swarm-ui")))
+
+TABS = ["tree", "outputs", "active", "agy", "mcp", "omp", "pitmux"]
+TAB_LABELS = {
+    "tree": "Tree",
+    "outputs": "Outputs",
+    "active": "Active",
+    "agy": "AGY",
+    "mcp": "MCP",
+    "omp": "omp",
+    "pitmux": "Pi/tm",
+}
+VIEW_MODES = ["Consolidated", "Chat", "Trace"]
+CLI_SOURCES = ["all", "agy", "mcp", "omp", "pi", "tmux"]
+
+_SECRET_PATTERNS = [
+    (re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\"'`]+", re.I), r"\1[REDACTED]"),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{12,}", re.I), "Bearer [REDACTED]"),
+    (re.compile(r"\b(sk-[a]nt-[A-Za-z0-9\-_]{10,}|sk-[A-Za-z0-9\-_]{16,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9\-]{10,})"), "[REDACTED_TOKEN]"),
+    (re.compile(r"((?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|ACCESS_KEY|PRIVATE_KEY)\s*[=:]\s*[\"']?)([^\s\"'`,;]+)", re.I), r"\1[REDACTED]"),
+    (re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)"), r"\1[REDACTED]\3"),
+]
+
+_SMOKE_TEST_RE = re.compile(
+    r"(?:\bPONG\b|reply with exactly|reply with ok\b|reply with the single word|reply with one token|"
+    r"explain why the sky is blue|\bPI_FN_OK\b|\bPI_Q4_OK\b|\bCOORD_AUTOROUTE_OK\b|\btest_[A-Za-z0-9_]+\b|"
+    r"say exactly\s+['\"]?(?:ok|pong|hello)['\"]?|"
+    r"what token did i ask|what code did i ask|remember code\s+sdk_|"
+    r"run the bash command\s+['\"`]?sleep|\bsleep\s+\d+\b|\bsdk_foo|\bverify_ok\b|smoke[_ -]?test)",
+    re.IGNORECASE,
+)
+
+
+def redact_secrets(text: Any) -> str:
+    s = str(text if text is not None else "")
+    for pat, repl in _SECRET_PATTERNS:
+        s = pat.sub(repl, s)
+    return s
+
+
+def is_smoke_test(t: dict[str, Any]) -> bool:
+    if t.get("is_smoke_test"):
+        return True
+    txt = f"{t.get('title') or ''} {t.get('prompt_preview') or ''}"
+    if _SMOKE_TEST_RE.search(txt):
+        return True
+    if str(t.get("title") or "").strip().lower() in ("hi", "ping", "pong", "ok", "hello"):
+        return True
+    return False
+
+
+_FALLBACK_MOD: Any = None
+_FALLBACK_LOCK = threading.Lock()
+
+
+def _load_fallback_module() -> Any:
+    global _FALLBACK_MOD
+    with _FALLBACK_LOCK:
+        if _FALLBACK_MOD is not None:
+            return _FALLBACK_MOD
+        loader = importlib.machinery.SourceFileLoader("local_swarm_ui_fallback", str(LOCAL_SWARM_UI_BIN))
+        spec = importlib.util.spec_from_loader("local_swarm_ui_fallback", loader)
+        if spec is None:
+            raise RuntimeError("Cannot load local-swarm-ui fallback")
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _FALLBACK_MOD = mod
+        return mod
+
+
+def _http_json(url: str, timeout: float = 2.0) -> tuple[bool, Any, int]:
+    req = urllib.request.Request(url, headers={"User-Agent": "agents-tui/3.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return True, json.loads(resp.read().decode("utf-8", "replace")), resp.status
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8", "replace"))
+        except Exception:
+            body = {"ok": False, "error": f"http_{exc.code}"}
+        return False, body, exc.code
+    except Exception:
+        return False, None, 0
+
+
+def fetch_state(base_url: str = DEFAULT_UI_URL, direct: bool = False) -> dict[str, Any]:
+    if not direct:
+        ok, data, _ = _http_json(f"{base_url}/api/state", timeout=1.8)
+        if ok and isinstance(data, dict) and "engines" in data:
+            data["_via"] = f"api:{base_url}"
+            return data
+    return {"engines": [], "_via": "direct"}
+
+
+def fetch_threads(
+    base_url: str = DEFAULT_UI_URL,
+    source: str = "all",
+    limit: int = 180,
+    direct: bool = False,
+) -> dict[str, Any]:
+    if not direct:
+        qs = urllib.parse.urlencode({"source": source, "limit": str(limit)})
+        ok, data, _ = _http_json(f"{base_url}/api/threads?{qs}", timeout=5.0)
+        if ok and isinstance(data, dict) and data.get("ok"):
+            data["_via"] = f"api:{base_url}"
+            return data
+    mod = _load_fallback_module()
+    data = mod.collect_threads(source=source, limit=limit)
+    data["_via"] = "direct"
+    return data
+
+
+def fetch_outputs(
+    base_url: str = DEFAULT_UI_URL,
+    lane: str = "all",
+    limit: int = 120,
+    direct: bool = False,
+) -> dict[str, Any]:
+    if not direct:
+        qs = urllib.parse.urlencode({"lane": lane, "limit": str(limit)})
+        ok, data, _ = _http_json(f"{base_url}/api/outputs?{qs}", timeout=5.0)
+        if ok and isinstance(data, dict) and data.get("ok"):
+            data["_via"] = f"api:{base_url}"
+            return data
+    mod = _load_fallback_module()
+    data = mod.collect_consolidated_outputs(lane_id=lane, limit=limit)
+    data["_via"] = "direct"
+    return data
+
+
+def fetch_thread_detail(
+    source: str,
+    thread_id: str,
+    base_url: str = DEFAULT_UI_URL,
+    limit: int = 200,
+    direct: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    if not direct:
+        s_q = urllib.parse.quote(source, safe="")
+        i_q = urllib.parse.quote(thread_id, safe="")
+        ok, data, code = _http_json(f"{base_url}/api/threads/{s_q}/{i_q}?limit={limit}", timeout=5.0)
+        if code in (200, 400, 404) and isinstance(data, dict):
+            data["_via"] = f"api:{base_url}"
+            return code, data
+    mod = _load_fallback_module()
+    code, data = mod.collect_thread_detail(source, thread_id, max_messages=limit)
+    data["_via"] = "direct"
+    return code, data
+
+
+def resolve_thread(
+    query: str,
+    base_url: str = DEFAULT_UI_URL,
+    source: str = "all",
+    direct: bool = False,
+) -> tuple[str, str] | None:
+    q = query.strip()
+    if not q:
+        return None
+    if ":" in q:
+        maybe_src, maybe_id = q.split(":", 1)
+        if maybe_src.lower() in ("agy", "mcp", "omp", "pi", "tmux") and maybe_id:
+            return maybe_src.lower(), maybe_id
+    data = fetch_threads(base_url=base_url, source=source, limit=180, direct=direct)
+    threads = data.get("threads") or []
+    for t in threads:
+        if str(t.get("id") or "") == q:
+            return str(t["source"]), str(t["id"])
+    for t in threads:
+        if str(t.get("tmux_session") or "") == q:
+            return str(t["source"]), str(t["id"])
+    ql = q.lower()
+    for t in threads:
+        if str(t.get("id") or "").lower().startswith(ql):
+            return str(t["source"]), str(t["id"])
+    for t in threads:
+        if (
+            ql in str(t.get("id") or "").lower()
+            or ql in str(t.get("title") or "").lower()
+            or ql in str(t.get("tmux_session") or "").lower()
+        ):
+            return str(t["source"]), str(t["id"])
+    return None
+
+
+def _tmux_session_alive(name: str) -> bool:
+    if not name or not re.fullmatch(r"[A-Za-z0-9_.\-:]+", name):
+        return False
+    try:
+        res = subprocess.run(
+            ["tmux", "has-session", "-t", name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _attach_tmux_cmd(name: str) -> list[str]:
+    if os.environ.get("TMUX"):
+        return ["tmux", "switch-client", "-t", name]
+    return ["tmux", "attach-session", "-t", name]
+
+
+# ── Text & ANSI Formatting Helpers ───────────────────────────────────────────
+
+def ansi(code: str, text: str, color: bool = True) -> str:
+    return f"\x1b[{code}m{text}\x1b[0m" if color else text
+
+
+def status_color_code(st: str) -> str:
+    s = str(st or "").lower()
+    if any(k in s for k in ("err", "fail", "hung", "cancel")):
+        return "31;1"
+    if s in ("running", "working", "in_flight", "active"):
+        return "32;1"
+    if s in ("done", "pass", "ready_for_app", "returned", "returned_to_app"):
+        return "36;1"
+    return "90"
+
+
+def disp_width(s: str) -> int:
+    w = 0
+    for ch in s:
+        if unicodedata.combining(ch):
+            continue
+        ea = unicodedata.east_asian_width(ch)
+        if ea in ("W", "F") or ord(ch) >= 0x1F300:
+            w += 2
+        else:
+            w += 1
+    return w
+
+
+def clip_keep_indent(s: str, width: int) -> str:
+    s = str(s or "").replace("\t", "  ").rstrip()
+    if width <= 0:
+        return ""
+    if disp_width(s) <= width:
+        return s
+    if width == 1:
+        return "…"
+    out: list[str] = []
+    cur = 0
+    for ch in s:
+        cw = 0 if unicodedata.combining(ch) else (
+            2 if (unicodedata.east_asian_width(ch) in ("W", "F") or ord(ch) >= 0x1F300) else 1
+        )
+        if cur + cw > width - 1:
+            break
+        out.append(ch)
+        cur += cw
+    return "".join(out) + "…"
+
+
+def clip_str(s: str, width: int) -> str:
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    return clip_keep_indent(s, width)
+
+
+def pad_disp(s: str, width: int) -> str:
+    clipped = clip_keep_indent(s, width)
+    rem = max(0, width - disp_width(clipped))
+    return clipped + (" " * rem)
+
+
+def fmt_age(sec: float | int | None, mtime: float | None = None) -> str:
+    if sec is None and mtime is not None:
+        sec = max(0.0, time.time() - float(mtime))
+    if sec is None:
+        return "-"
+    s = max(0, int(round(float(sec))))
+    if s < 60:
+        return f"{s}s"
+    m, sec_r = divmod(s, 60)
+    if m < 60:
+        return f"{m}m" if sec_r == 0 or m >= 10 else f"{m}m{sec_r:02d}s"
+    h, m = divmod(m, 60)
+    if h < 48:
+        return f"{h}h{m:02d}m"
+    return f"{h // 24}d"
+
+
+def short_model(model: str | None, backend: str | None = None) -> str:
+    m = str(model or backend or "").strip()
+    if not m:
+        return "-"
+    m = m.split("/")[-1]
+    ml = m.lower()
+    if "flash-next" in ml or "qwen38" in ml:
+        return "flash-next"
+    if "qwen4" in ml:
+        return "qwen4"
+    if "lfm3-vl" in ml:
+        return "lfm3-vl"
+    if "lfm3" in ml:
+        return "lfm3"
+    if "agy" in ml:
+        return "agy-app"
+    return clip_str(m, 14)
+
+
+def _fmt_tok_m(tokens: int | float | None) -> str:
+    if not tokens:
+        return "0"
+    return f"{float(tokens) / 1_000_000.0:.2f}M"
+
+
+def _fmt_gib(mib: int | float | None) -> str:
+    if mib is None:
+        return "-"
+    return f"{float(mib) / 1024.0:.1f}G"
+
+
+def _wrap_text_lines(text: str, width: int) -> list[str]:
+    w = max(16, width)
+    out: list[str] = []
+    for raw_ln in text.splitlines():
+        if not raw_ln.strip():
+            out.append("")
+            continue
+        wrapped = textwrap.wrap(raw_ln, width=w, replace_whitespace=False, drop_whitespace=False)
+        out.extend(wrapped or [""])
+    return out
+
+
+# ── Executive Summary & Conversation Cleaning ────────────────────────────────
+
+def _summarize_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
+    cnt: dict[str, int] = collections.Counter()
+    for tc in tool_calls:
+        if isinstance(tc, dict) and tc.get("name"):
+            cnt[str(tc["name"])] += 1
+    if not cnt:
+        return "0 tools"
+    parts = [f"{nm}×{c}" if c > 1 else nm for nm, c in sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:6]]
+    if len(cnt) > 6:
+        parts.append(f"+{len(cnt) - 6} more")
+    return ", ".join(parts)
+
+
+def _clean_task_goal(detail: dict[str, Any]) -> str:
+    t = detail.get("thread") or {}
+    msgs = detail.get("messages") or []
+    raw = ""
+    for m in msgs:
+        if str(m.get("role") or "").lower() == "user":
+            txt = redact_secrets(m.get("text") or "").strip()
+            if txt:
+                raw = txt
+                break
+    if not raw:
+        raw = redact_secrets(t.get("prompt_preview") or t.get("title") or "").strip()
+    if not raw:
+        return ""
+    raw = re.sub(r"^Role:\s*[^\n]+\s*", "", raw, flags=re.I)
+    if "\nTask:\n" in raw:
+        raw = raw.split("\nTask:\n", 1)[1]
+    elif "\nTask:" in raw:
+        raw = raw.split("\nTask:", 1)[1]
+    raw = re.sub(r"^You have just started\.[^\n]*\n+", "", raw, flags=re.I).strip()
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    return "\n".join(lines[:4])[:480]
+
+
+def _extract_latest_result(detail: dict[str, Any]) -> tuple[str, str]:
+    t = detail.get("thread") or {}
+    msgs = detail.get("messages") or []
+    st = str(t.get("status") or "").lower()
+    for m in reversed(msgs):
+        if str(m.get("role") or "").lower() == "assistant":
+            txt = redact_secrets(m.get("text") or "").strip()
+            if txt and len(txt) >= 12:
+                return ("LIVE LATEST OUTPUT" if st in ("running", "active", "working") else "LATEST RESULT / VERDICT"), txt[:1600]
+    raw_tail = redact_secrets(detail.get("raw_log_tail") or "").strip()
+    if raw_tail:
+        tail_lines = [ln for ln in raw_tail.splitlines() if ln.strip()][-6:]
+        if tail_lines:
+            return ("LIVE PANE / LOG TAIL" if st in ("running", "active", "working") else "LAST OUTPUT TAIL"), "\n".join(tail_lines)
+    return "STATUS", f"Status: {t.get('status') or 'unknown'} (no assistant output yet)"
+
+
+# ── CLI Commands: list / show / tail / attach ────────────────────────────────
+
+def cmd_list(args: argparse.Namespace) -> int:
+    use_color = sys.stdout.isatty() and not args.no_color
+    data = fetch_threads(base_url=args.url, source=args.source, limit=max(args.limit * 2, 60), direct=args.direct)
+    if not data.get("ok"):
+        print(f"error: {data.get('error', 'failed_to_fetch_threads')}", file=sys.stderr)
+        return 1
+    raw_threads = data.get("threads") or []
+    threads = [t for t in raw_threads if args.all_tests or t.get("source") == "agy" or not is_smoke_test(t)][: args.limit]
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    cols = shutil.get_terminal_size((132, 40)).columns
+    counts = data.get("counts") or {}
+    hdr = (
+        f"Local Agent Threads ({len(threads)} shown · "
+        f"agy:{counts.get('agy', 0)} mcp:{counts.get('mcp', 0)} omp:{counts.get('omp', 0)} pi:{counts.get('pi', 0)} tmux:{counts.get('tmux', 0)}) "
+        f"[{data.get('_via', 'api')}]"
+    )
+    print(ansi("1;36", hdr, use_color))
+    print(ansi("90", "─" * min(cols, 140), use_color))
+    id_w = 20 if cols >= 120 else 14
+    lane_w = 20 if cols >= 120 else 14
+    header_row = f"{'SRC':4s} {'ID':{id_w}s} {'STATUS':9s} {'AGY LANE':{lane_w}s} {'MODEL':11s} {'AGE':6s} {'TITLE'}"
+    print(ansi("1;37", header_row[:cols], use_color))
+
+    for t in threads:
+        src = str(t.get("source") or "")[:4]
+        tid = clip_str(str(t.get("id") or ""), id_w)
+        st = clip_str(str(t.get("status") or ""), 9)
+        lane = clip_str(str(t.get("agy_lane_title") or "-"), lane_w)
+        model = clip_str(short_model(t.get("model"), t.get("backend")), 11)
+        age_t = fmt_age(t.get("elapsed_s"), t.get("mtime"))
+        used = 4 + 1 + id_w + 1 + 9 + 1 + lane_w + 1 + 11 + 1 + 6 + 1
+        rem = max(14, cols - used)
+        title = clip_str(redact_secrets(t.get("title") or t.get("prompt_preview") or ""), rem)
+        src_col = "36" if src == "agy" else ("35" if src == "mcp" else ("34" if src == "omp" else "32"))
+        line = (
+            f"{ansi(src_col, f'{src:4s}', use_color)} "
+            f"{tid:{id_w}s} "
+            f"{ansi(status_color_code(st), f'{st:9s}', use_color)} "
+            f"{lane:{lane_w}s} {model:11s} "
+            f"{age_t:>6s} {title}"
+        )
+        print(line)
+    return 0
+
+
+def _format_detail_lines(
+    detail: dict[str, Any],
+    tail_lines: int = 25,
+    show_thinking: bool = False,
+    show_tools: bool = False,
+    show_system: bool = False,
+    use_color: bool = True,
+    width: int = 110,
+) -> list[str]:
+    t = detail.get("thread") or {}
+    meta = detail.get("meta") or {}
+    msgs = detail.get("messages") or []
+    lines: list[str] = []
+
+    lane_t = t.get("agy_lane_title") or t.get("agy_conv_title") or ""
+    lane_id = (t.get("agy_lane_id") or t.get("agy_conv_id") or "")[:8]
+    if lane_t and detail.get("source") != "agy":
+        lines.append(ansi("1;36", f"★ Parent AGY Lane: {lane_t} [{lane_id}]", use_color))
+
+    title = redact_secrets(t.get("title") or detail.get("id") or "")
+    lines.append(ansi("1;37", f"[{detail.get('source')}] {title}", use_color))
+    meta_bits = [
+        f"id={detail.get('id')}",
+        f"status={t.get('status')}",
+        f"model={t.get('model') or t.get('backend') or '-'}",
+        f"turns={t.get('turn_count', 0)}",
+        f"tools={t.get('tool_calls_count', 0)}",
+    ]
+    if meta.get("output_sha16"):
+        meta_bits.append(f"sha16={meta['output_sha16']}")
+    lines.append(ansi("36", " · ".join(meta_bits), use_color))
+    if t.get("tmux_attach"):
+        lines.append(ansi("32", f"tmux: {t['tmux_attach']}", use_color))
+
+    goal = _clean_task_goal(detail)
+    if goal:
+        lines.append("")
+        lines.append(ansi("1;33", "TASK / GOAL:", use_color))
+        for wl in textwrap.wrap(goal, width=max(40, width - 2))[:6]:
+            lines.append("  " + wl)
+
+    res_lbl, res_txt = _extract_latest_result(detail)
+    lines.append("")
+    lines.append(ansi("1;32", f"★ {res_lbl}:", use_color))
+    for raw_ln in res_txt.splitlines():
+        for wl in textwrap.wrap(raw_ln, width=max(40, width - 2)) or [""]:
+            lines.append(ansi("32", "  " + wl, use_color))
+
+    lines.append("")
+    lines.append(ansi("90", "─── Timeline ───", use_color))
+    for m in msgs:
+        role = str(m.get("role") or "assistant").lower()
+        if role == "system" and not show_system:
+            continue
+        if role == "thinking" and not show_thinking:
+            ch = m.get("chars") or len(str(m.get("text") or ""))
+            lines.append(ansi("90", f"  ◌ Thinking ({ch} chars)", use_color))
+            continue
+        if m.get("is_tool_batch") or role == "tool_batch":
+            if not show_tools:
+                lines.append(ansi("90", f"  ··· [{m.get('tool_count', 0)} tool calls: {m.get('tool_summary', '')} — --tools]", use_color))
+                continue
+            role = "tool"
+        if role == "tool" and not show_tools and not m.get("is_error"):
+            tname = str(m.get("tool_name") or m.get("title") or "tool")
+            body = redact_secrets(m.get("text") or "").strip()
+            lc = len(body.splitlines()) if body else 0
+            lines.append(ansi("90", f"  ··· [{tname}: {lc} lines collapsed]", use_color))
+            continue
+        ts = str(m.get("ts") or "")
+        ts_short = ts[11:19] + "Z" if len(ts) >= 19 else ts
+        rc = "31;1" if m.get("is_error") else ("36;1" if role == "user" else ("32;1" if role == "assistant" else ("35" if role == "thinking" else "33")))
+        lines.append(ansi(rc, f"[{role.upper()}]" + (f" ({ts_short})" if ts_short else ""), use_color))
+        body = redact_secrets(m.get("text") or "").strip()
+        if body:
+            for raw_ln in body.splitlines():
+                for wl in textwrap.wrap(raw_ln, width=max(40, width - 2)) or [""]:
+                    lines.append("  " + wl)
+        tcs = m.get("tool_calls") or []
+        if tcs:
+            if show_tools:
+                for tc in tcs:
+                    lines.append(ansi("33", f"  ⚙ {tc.get('name', 'tool')}: {redact_secrets(tc.get('args', ''))[:160]}", use_color))
+            else:
+                lines.append(ansi("90", f"  ··· [{len(tcs)} tool calls: {_summarize_tool_calls(tcs)}]", use_color))
+
+    raw_tail = redact_secrets(detail.get("raw_log_tail") or "").strip()
+    if raw_tail and tail_lines > 0 and show_tools:
+        lines.append("")
+        lines.append(ansi("1;90", f"─── Raw Log / Pane Tail (last {tail_lines} lines) ───", use_color))
+        for ln in raw_tail.splitlines()[-tail_lines:]:
+            lines.append(ansi("90", ln, use_color))
+    return lines
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    use_color = sys.stdout.isatty() and not args.no_color
+    resolved = resolve_thread(args.id, base_url=args.url, direct=args.direct)
+    if resolved is None:
+        print(f"error: thread not found: {args.id}", file=sys.stderr)
+        return 1
+    src, tid = resolved
+    code, detail = fetch_thread_detail(src, tid, base_url=args.url, direct=args.direct)
+    if code != 200 or not detail.get("ok"):
+        print(f"error ({code}): {detail.get('error', 'failed')}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(detail, indent=2))
+        return 0
+    cols = shutil.get_terminal_size((110, 40)).columns
+    lines = _format_detail_lines(
+        detail,
+        tail_lines=args.tail,
+        show_thinking=args.thinking,
+        show_tools=args.tools,
+        show_system=args.system,
+        use_color=use_color,
+        width=cols,
+    )
+    print("\n".join(lines))
+    return 0
+
+
+def cmd_tail(args: argparse.Namespace) -> int:
+    use_color = sys.stdout.isatty() and not args.no_color
+    resolved = resolve_thread(args.id, base_url=args.url, direct=args.direct)
+    if resolved is None:
+        print(f"error: thread not found: {args.id}", file=sys.stderr)
+        return 1
+    src, tid = resolved
+    last_hash = ""
+    follow = not args.once
+    try:
+        while True:
+            code, detail = fetch_thread_detail(src, tid, base_url=args.url, direct=args.direct)
+            if code != 200 or not detail.get("ok"):
+                print(f"error ({code}): {detail.get('error', 'failed')}", file=sys.stderr)
+                return 1
+            raw_tail = str(detail.get("raw_log_tail") or "")
+            msgs = detail.get("messages") or []
+            snap_key = f"{len(msgs)}:{raw_tail[-500:]}"
+            if snap_key != last_hash:
+                last_hash = snap_key
+                if follow and sys.stdout.isatty():
+                    sys.stdout.write("\x1b[H\x1b[J")
+                cols = shutil.get_terminal_size((110, 40)).columns
+                lines = _format_detail_lines(detail, tail_lines=args.tail, show_tools=True, use_color=use_color, width=cols)
+                print("\n".join(lines[-(max(30, args.tail + 24)):]))
+                sys.stdout.flush()
+            if not follow:
+                return 0
+            time.sleep(2.0)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_attach(args: argparse.Namespace) -> int:
+    q = args.id.strip()
+    if _tmux_session_alive(q):
+        os.execvp("tmux", _attach_tmux_cmd(q))
+    resolved = resolve_thread(q, base_url=args.url, direct=args.direct)
+    if resolved is None:
+        print(f"error: no thread or tmux session found matching: {q}", file=sys.stderr)
+        return 1
+    src, tid = resolved
+    code, detail = fetch_thread_detail(src, tid, base_url=args.url, direct=args.direct)
+    sess = str((detail.get("thread") or {}).get("tmux_session") or "") if code == 200 else ""
+    if not sess or not _tmux_session_alive(sess):
+        print(f"error: thread {src}:{tid} has no live tmux session", file=sys.stderr)
+        return 1
+    os.execvp("tmux", _attach_tmux_cmd(sess))
+    return 0
+
+
+# ── Background Poller with Wakeup Pipe ───────────────────────────────────────
+
+class _Poller:
+    """Event-driven 3s poller notifying UI via os.write(wake_w, b'1') on actual changes."""
+
+    def __init__(self, base_url: str, direct: bool, wake_w: int) -> None:
+        self.base_url = base_url
+        self.direct = direct
+        self.wake_w = wake_w
+        self.lock = threading.Lock()
+        self.wake_evt = threading.Event()
+        self.stop_evt = threading.Event()
+
+        self.desired_key: tuple[str, str] | None = None
+        self.force_list = True
+        self.force_detail = True
+
+        self.state: dict[str, Any] = {"engines": []}
+        self.threads: list[dict[str, Any]] = []
+        self.counts: dict[str, int] = {}
+        self.outputs: list[dict[str, Any]] = []
+        self.via = "loading"
+        self.detail: dict[str, Any] | None = None
+        self.detail_key: tuple[str, str] | None = None
+
+        self.state_ver = 0
+        self.threads_ver = 0
+        self.outputs_ver = 0
+        self.detail_ver = 0
+        self._last_threads_sig = ""
+        self._last_outputs_sig = ""
+        self._last_detail_sig = ""
+
+        self._thread = threading.Thread(target=self._run, name="agents-poller", daemon=True)
+        self._thread.start()
+
+    def _notify_ui(self) -> None:
+        try:
+            os.write(self.wake_w, b"1")
+        except OSError:
+            pass
+
+    def set_selected(self, key: tuple[str, str] | None, force: bool = False) -> None:
+        with self.lock:
+            if key != self.desired_key or force:
+                self.desired_key = key
+                if key is None:
+                    self.detail = None
+                    self.detail_key = None
+                    self._last_detail_sig = ""
+                else:
+                    self.force_detail = True
+                    self.wake_evt.set()
+
+    def trigger_refresh(self) -> None:
+        with self.lock:
+            self.force_list = True
+            self.force_detail = True
+            self.wake_evt.set()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "state": self.state,
+                "threads": list(self.threads),
+                "counts": dict(self.counts),
+                "outputs": list(self.outputs),
+                "via": self.via,
+                "detail": self.detail,
+                "detail_key": self.detail_key,
+                "state_ver": self.state_ver,
+                "threads_ver": self.threads_ver,
+                "outputs_ver": self.outputs_ver,
+                "detail_ver": self.detail_ver,
+            }
+
+    def stop(self) -> None:
+        self.stop_evt.set()
+        self.wake_evt.set()
+
+    def _run(self) -> None:
+        last_list_t = 0.0
+        last_det_t = 0.0
+        while not self.stop_evt.is_set():
+            now = time.monotonic()
+            with self.lock:
+                key = self.desired_key
+                do_list = self.force_list or (now - last_list_t >= 3.0)
+                do_det = (key is not None) and (self.force_detail or (now - last_det_t >= 3.0))
+                self.force_list = False
+                self.force_detail = False
+
+            changed = False
+            if do_list:
+                last_list_t = time.monotonic()
+                st_res = fetch_state(self.base_url, direct=self.direct)
+                th_res = fetch_threads(self.base_url, source="all", limit=180, direct=self.direct)
+                early_notify = False
+                with self.lock:
+                    if st_res.get("engines"):
+                        self.state = st_res
+                        self.state_ver += 1
+                        early_notify = True
+                    if th_res.get("ok"):
+                        th_list = th_res.get("threads") or []
+                        sig = f"{len(th_list)}:" + "|".join(f"{x.get('source')}:{x.get('id')}:{x.get('status')}:{x.get('mtime')}" for x in th_list[:40])
+                        self.via = str(th_res.get("_via") or "api")
+                        if sig != self._last_threads_sig:
+                            self._last_threads_sig = sig
+                            self.threads = th_list
+                            self.counts = th_res.get("counts") or {}
+                            self.threads_ver += 1
+                            early_notify = True
+                if early_notify:
+                    self._notify_ui()
+                out_res = fetch_outputs(self.base_url, lane="all", limit=120, direct=self.direct)
+                with self.lock:
+                    if out_res.get("ok"):
+                        olist = out_res.get("outputs") or []
+                        osig = f"{len(olist)}:" + (f"{olist[-1].get('ts')}:{olist[-1].get('text', '')[:80]}" if olist else "")
+                        if osig != self._last_outputs_sig:
+                            self._last_outputs_sig = osig
+                            self.outputs = olist
+                            self.outputs_ver += 1
+                            changed = True
+
+            if do_det and key is not None:
+                last_det_t = time.monotonic()
+                code, det = fetch_thread_detail(key[0], key[1], base_url=self.base_url, limit=180, direct=self.direct)
+                with self.lock:
+                    if code == 200 and det.get("ok"):
+                        msgs = det.get("messages") or []
+                        dsig = f"{key}:{len(msgs)}:{(det.get('thread') or {}).get('status')}:{str(det.get('raw_log_tail') or '')[-120:]}"
+                        if dsig != self._last_detail_sig or self.detail_key != key:
+                            self._last_detail_sig = dsig
+                            self.detail = det
+                            self.detail_key = key
+                            self.detail_ver += 1
+                            changed = True
+
+            if changed:
+                self._notify_ui()
+            self.wake_evt.wait(timeout=0.35)
+            self.wake_evt.clear()
+
+
+# ── Sidebar Tree Builder (Stable Row Keys) ───────────────────────────────────
+
+def _build_sidebar_tree(
+    all_threads: list[dict[str, Any]],
+    tab: str,
+    search_q: str,
+    show_tests: bool,
+    collapsed_lanes: set[str],
+) -> tuple[list[dict[str, Any]], int]:
+    hidden_smoke = 0
+    kept: list[dict[str, Any]] = []
+    for t in all_threads:
+        if t.get("source") != "agy" and is_smoke_test(t):
+            hidden_smoke += 1
+            if not show_tests:
+                continue
+        kept.append(t)
+
+    q = search_q.strip().lower()
+
+    def matches_q(t: dict[str, Any]) -> bool:
+        if not q:
+            return True
+        hay = (
+            f"{t.get('id')} {t.get('source')} {t.get('title')} {t.get('status')} "
+            f"{t.get('role')} {t.get('model')} {t.get('agy_lane_title', '')} "
+            f"{t.get('tmux_session', '')} {t.get('prompt_preview', '')}"
+        ).lower()
+        return q in hay
+
+    outputs_pinned = {
+        "row_key": ("outputs", "all"),
+        "kind": "outputs",
+        "title": "★ ALL OUTPUTS — Consolidated Live Feed",
+        "subtitle": "Chronological User/Assistant & Worker outputs",
+        "thread": None,
+        "mtime": time.time(),
+    }
+
+    if tab == "outputs":
+        return [outputs_pinned], hidden_smoke
+
+    if tab != "tree":
+        rows: list[dict[str, Any]] = []
+        for t in kept:
+            src = str(t.get("source") or "").lower()
+            st = str(t.get("status") or "").lower()
+            if tab == "active" and st not in ("active", "running", "working", "in_flight"):
+                continue
+            if tab == "agy" and src != "agy":
+                continue
+            if tab == "mcp" and src != "mcp":
+                continue
+            if tab == "omp" and src != "omp":
+                continue
+            if tab == "pitmux" and src not in ("pi", "tmux"):
+                continue
+            if not matches_q(t):
+                continue
+            rows.append({
+                "row_key": ("item", str(t["source"]), str(t["id"])),
+                "kind": "item",
+                "thread": t,
+                "is_last_child": False,
+                "indented": False,
+            })
+        return rows, hidden_smoke
+
+    # Tab == "tree" (By AGY Lane)
+    agy_by_id: dict[str, dict[str, Any]] = {}
+    children_by_lane: dict[str, list[dict[str, Any]]] = {}
+    lane_titles: dict[str, str] = {}
+
+    for t in kept:
+        if t.get("source") == "agy":
+            lid = str(t["id"])
+            agy_by_id[lid] = t
+            lane_titles[lid] = str(t.get("title") or lid[:8])
+            children_by_lane.setdefault(lid, [])
+
+    for t in kept:
+        if t.get("source") == "agy":
+            continue
+        lid = str(t.get("agy_lane_id") or "standalone")
+        ltitle = str(t.get("agy_lane_title") or ("Standalone Local Lanes" if lid == "standalone" else lid[:8]))
+        lane_titles.setdefault(lid, ltitle)
+        children_by_lane.setdefault(lid, []).append(t)
+
+    lane_entries: list[dict[str, Any]] = []
+    for lid, title in lane_titles.items():
+        agy_t = agy_by_id.get(lid)
+        kids = children_by_lane.get(lid, [])
+        if q:
+            agy_match = bool(agy_t and matches_q(agy_t)) or (q in title.lower()) or (q in lid.lower())
+            vis_kids = kids if agy_match else [k for k in kids if matches_q(k)]
+            if not agy_match and not vis_kids:
+                continue
+        else:
+            vis_kids = kids
+
+        vis_kids = sorted(
+            vis_kids,
+            key=lambda k: (
+                1 if str(k.get("status") or "").lower() in ("active", "running", "working", "in_flight") else 0,
+                float(k.get("mtime") or 0.0),
+            ),
+            reverse=True,
+        )
+        act_cnt = sum(1 for k in vis_kids if str(k.get("status") or "").lower() in ("active", "running", "working", "in_flight"))
+        agy_act = bool(agy_t and str(agy_t.get("status") or "").lower() in ("active", "running"))
+        max_mt = max([float(agy_t.get("mtime") or 0.0) if agy_t else 0.0] + [float(k.get("mtime") or 0.0) for k in vis_kids])
+        lane_entries.append({
+            "lane_id": lid,
+            "title": title,
+            "thread": agy_t,
+            "kids": vis_kids,
+            "active_cnt": act_cnt,
+            "agy_act": agy_act,
+            "is_standalone": (lid == "standalone"),
+            "max_mtime": max_mt,
+        })
+
+    lane_entries.sort(
+        key=lambda e: (
+            0 if e["is_standalone"] else 1,
+            1 if (e["active_cnt"] > 0 or e["agy_act"]) else 0,
+            e["active_cnt"],
+            e["max_mtime"],
+        ),
+        reverse=True,
+    )
+
+    rows = []
+    if not q or "outputs" in q or "all" in q:
+        rows.append(outputs_pinned)
+
+    for e in lane_entries:
+        lid = e["lane_id"]
+        is_col = lid in collapsed_lanes
+        rows.append({
+            "row_key": ("lane", lid),
+            "kind": "lane",
+            "lane_id": lid,
+            "title": e["title"],
+            "thread": e["thread"],
+            "active_cnt": e["active_cnt"],
+            "total_cnt": len(e["kids"]),
+            "collapsed": is_col,
+            "mtime": e["max_mtime"],
+        })
+        if not is_col:
+            kids = e["kids"]
+            for idx_k, kt in enumerate(kids):
+                rows.append({
+                    "row_key": ("item", str(kt["source"]), str(kt["id"])),
+                    "kind": "item",
+                    "thread": kt,
+                    "is_last_child": (idx_k == len(kids) - 1),
+                    "indented": True,
+                })
+    return rows, hidden_smoke
+
+
+# ── Right Pane Render Builders (ANSI Styled Lines) ───────────────────────────
+
+_S_RESET = "\x1b[0m"
+_S_DIM = "\x1b[38;5;244m"
+_S_TEXT = "\x1b[38;5;252m"
+_S_BOLD = "\x1b[1;38;5;255m"
+_S_CYAN = "\x1b[1;38;5;51m"
+_S_BLUE = "\x1b[1;38;5;39m"
+_S_GREEN = "\x1b[1;38;5;42m"
+_S_GREEN_BODY = "\x1b[38;5;114m"
+_S_AMBER = "\x1b[1;38;5;220m"
+_S_MAGENTA = "\x1b[38;5;177m"
+_S_RED = "\x1b[1;38;5;203m"
+_S_RES_HDR = "\x1b[1;38;5;232;48;5;42m"
+_S_CHIP = "\x1b[38;5;243m"
+
+
+def _build_consolidated_outputs_lines(outputs: list[dict[str, Any]], width: int) -> list[tuple[str, str]]:
+    """Render chronological (latest at bottom) consolidated outputs feed."""
+    if not outputs:
+        return [("  Waiting for consolidated outputs…", _S_DIM)]
+    inner_w = max(28, width - 3)
+    out: list[tuple[str, str]] = []
+    for o in outputs:
+        ts = str(o.get("ts") or "")
+        hhmm = ts[11:16] + "Z" if len(ts) >= 16 else "-"
+        lane = clip_str(str(o.get("agy_lane_title") or o.get("title") or o.get("source") or ""), 28)
+        src = str(o.get("source") or "")
+        kind = str(o.get("kind") or "output")
+        if kind == "user":
+            col = _S_BLUE
+            k_lbl = "USER"
+        elif kind == "error":
+            col = _S_RED
+            k_lbl = "ERROR"
+        elif kind in ("worker_output", "worker_live"):
+            col = _S_GREEN
+            k_lbl = f"{src.upper()} OUTPUT"
+        else:
+            col = _S_GREEN
+            k_lbl = "ASSISTANT"
+        hdr = f"  [{hhmm}] [{lane}] · {k_lbl}"
+        if src != "agy" and o.get("tmux_session"):
+            hdr += f" · tmux:{o['tmux_session']}"
+        out.append((clip_keep_indent(hdr, width - 1), col))
+        body = redact_secrets(o.get("text") or "").strip()
+        for ln in _wrap_text_lines(body, inner_w - 3)[:14]:
+            out.append((f"    {ln}", _S_RED if kind == "error" else _S_TEXT))
+        out.append(("", _S_TEXT))
+    return out
+
+
+def _render_message_turns(
+    msgs: list[dict[str, Any]],
+    width: int,
+    view_mode: str,
+    show_tools: bool,
+    show_thinking: bool,
+    show_system: bool,
+    source_tag: str = "",
+) -> list[tuple[str, str]]:
+    inner_w = max(28, width - 3)
+    out: list[tuple[str, str]] = []
+    for m in msgs:
+        role = str(m.get("role") or "assistant").lower()
+        is_err = bool(m.get("is_error"))
+        ts = str(m.get("ts") or "")
+        ts_s = ts[11:19] + "Z" if len(ts) >= 19 else ts
+
+        if view_mode == "Chat":
+            if role not in ("user", "assistant") and not is_err:
+                continue
+            txt = redact_secrets(m.get("text") or "").strip()
+            if not txt:
+                continue
+
+        if role == "system" and not show_system and not is_err:
+            continue
+
+        if role == "thinking":
+            if not show_thinking and view_mode != "Trace":
+                continue
+            ch = m.get("chars") or len(str(m.get("text") or ""))
+            out.append((f"  ◌ THINKING ({ch} chars) {ts_s}", _S_MAGENTA))
+            for ln in _wrap_text_lines(redact_secrets(m.get("text") or ""), inner_w - 4):
+                out.append((f"    {ln}", _S_MAGENTA))
+            continue
+
+        if m.get("is_tool_batch") or role == "tool_batch":
+            if not show_tools and view_mode != "Trace":
+                out.append((clip_keep_indent(f"  ··· [{m.get('tool_count', 0)} tool calls: {m.get('tool_summary', '')} — press o]", width - 1), _S_CHIP))
+            else:
+                out.append((f"  ⚙ TOOL BATCH ({m.get('tool_count', 0)}): {m.get('tool_summary', '')} {ts_s}", _S_AMBER))
+                for tc in (m.get("tool_calls") or [])[:20]:
+                    t_s = f"    ⚙ {tc.get('name', 'tool')}: {redact_secrets(tc.get('args', ''))[:140]}"
+                    out.append((clip_keep_indent(t_s, width - 1), _S_AMBER))
+            continue
+
+        if role == "tool" and not is_err:
+            if not show_tools and view_mode != "Trace":
+                tname = str(m.get("tool_name") or "tool")
+                lc = len(str(m.get("text") or "").splitlines())
+                out.append((clip_keep_indent(f"  ··· [{tname}: {lc} lines — press o]", width - 1), _S_CHIP))
+                continue
+
+        txt = redact_secrets(m.get("text") or "").strip()
+        tcs = m.get("tool_calls") or []
+        if role == "assistant" and not txt and tcs and not is_err:
+            if not show_tools and view_mode != "Trace":
+                if view_mode != "Chat":
+                    out.append((clip_keep_indent(f"  ··· [{len(tcs)} tool calls: {_summarize_tool_calls(tcs)} — press o]", width - 1), _S_CHIP))
+                continue
+
+        if role == "user":
+            col, icon = _S_BLUE, "▸ USER"
+        elif role == "assistant":
+            col, icon = (_S_RED if is_err else _S_GREEN), ("✖ ERROR" if is_err else "◆ ASSISTANT")
+        elif role == "tool":
+            col, icon = (_S_RED if is_err else _S_AMBER), f"⚙ TOOL · {m.get('tool_name', 'tool')}"
+        else:
+            col, icon = (_S_RED if is_err else _S_DIM), f"· {role.upper()}"
+
+        pfx = f" [{source_tag}]" if source_tag else ""
+        hdr = f"  {icon}{pfx}" + (f"  {ts_s}" if ts_s else "")
+        out.append((clip_keep_indent(hdr, width - 1), col))
+        if txt:
+            for ln in _wrap_text_lines(txt, inner_w - 4):
+                out.append((f"    {ln}", _S_RED if is_err else _S_TEXT))
+        if tcs and (show_tools or view_mode == "Trace"):
+            for tc in tcs:
+                out.append((clip_keep_indent(f"    ⚙ {tc.get('name', 'tool')}: {redact_secrets(tc.get('args', ''))[:140]}", width - 1), _S_AMBER))
+        elif tcs and view_mode != "Chat":
+            out.append((clip_keep_indent(f"    ··· [{len(tcs)} tool calls: {_summarize_tool_calls(tcs)} — press o]", width - 1), _S_CHIP))
+        out.append(("", _S_TEXT))
+    return out
+
+
+def _build_right_pane_lines(
+    sel_row: dict[str, Any] | None,
+    detail: dict[str, Any] | None,
+    outputs: list[dict[str, Any]],
+    all_threads: list[dict[str, Any]],
+    width: int,
+    view_mode: str,
+    show_tools: bool,
+    show_thinking: bool,
+    show_system: bool,
+    show_raw_tail: bool,
+) -> list[tuple[str, str]]:
+    if not sel_row:
+        return [("  Select an AGY lane, Consolidated Outputs, or worker thread…", _S_DIM)]
+
+    if sel_row["kind"] == "outputs":
+        return _build_consolidated_outputs_lines(outputs, width)
+
+    inner_w = max(28, width - 3)
+    out: list[tuple[str, str]] = []
+
+    if sel_row["kind"] == "lane" and sel_row["thread"] is None:
+        lid = sel_row["lane_id"]
+        lane_outs = [o for o in outputs if str(o.get("agy_lane_id") or "") == lid]
+        if lane_outs:
+            return _build_consolidated_outputs_lines(lane_outs, width)
+        kids = [t for t in all_threads if str(t.get("agy_lane_id") or "standalone") == lid and t.get("source") != "agy"]
+        for k in kids[:25]:
+            out.append((clip_keep_indent(f"  ● [{k.get('source')}] {k.get('title') or k.get('id')} ({k.get('status')})", width - 1), _S_TEXT))
+        return out or [("  No standalone outputs yet.", _S_DIM)]
+
+    if not detail or not detail.get("ok"):
+        t_fb = sel_row.get("thread") or {}
+        return [(f"  Loading [{t_fb.get('source', '?')}] {t_fb.get('title') or t_fb.get('id', '?')}…", _S_DIM)]
+
+    t = detail.get("thread") or {}
+    meta = detail.get("meta") or {}
+    msgs = detail.get("messages") or []
+    src = str(detail.get("source") or t.get("source") or "")
+
+    # 1. Clean chronological conversation turns (with coalesced tool batches -> zero yellow wall!)
+    turn_lines = _render_message_turns(
+        msgs,
+        width=width,
+        view_mode=view_mode,
+        show_tools=show_tools,
+        show_thinking=show_thinking,
+        show_system=show_system,
+    )
+    out.extend(turn_lines)
+
+    # 2. If AGY Lane in Consolidated mode: append child worker outputs chronologically + artifacts
+    if src == "agy" and view_mode == "Consolidated":
+        cid = str(detail.get("id") or "")
+        worker_outs = [o for o in outputs if str(o.get("agy_lane_id") or "") == cid and o.get("source") != "agy"]
+        if worker_outs:
+            out.append((clip_keep_indent("  ─── LINKED LOCAL WORKER OUTPUTS ───", width - 1), _S_CYAN))
+            out.extend(_build_consolidated_outputs_lines(worker_outs[-12:], width))
+        arts = meta.get("artifacts") or []
+        if arts:
+            out.append((clip_keep_indent(f"  ◆ ARTIFACTS ({len(arts)})", width - 1), _S_CYAN))
+            for a in arts[:4]:
+                out.append((clip_keep_indent(f"    • {a.get('name')}: {clip_str(a.get('preview') or '', inner_w - 22)}", width - 1), _S_DIM))
+            out.append(("", _S_TEXT))
+
+    # 3. Highlighted Latest Result / Verdict summary right at the bottom (where follow=True starts!)
+    res_lbl, res_txt = _extract_latest_result(detail)
+    hdr_bar = f"  ★ {res_lbl} " + "─" * max(4, inner_w - len(res_lbl) - 6)
+    out.append((clip_keep_indent(hdr_bar, width - 1), _S_RES_HDR))
+    for ln in _wrap_text_lines(res_txt, inner_w - 3)[:14]:
+        out.append((f"  ┃ {ln}", _S_GREEN_BODY))
+
+    raw_tail = redact_secrets(detail.get("raw_log_tail") or "").strip()
+    if (show_raw_tail or view_mode == "Trace") and raw_tail:
+        out.append(("", _S_TEXT))
+        out.append(("  ─── Raw Log / Pane Tail (redacted) ───", _S_CYAN))
+        for raw_ln in raw_tail.splitlines()[-40:]:
+            for wl in _wrap_text_lines(raw_ln, inner_w - 3):
+                out.append((f"   {wl}", _S_DIM))
+
+    return out
+
+
+# ── Raw-Terminal Input Decoder (CSI + SS3 + SGR 1006 + X10 Mouse) ────────────
+
+class _InputDecoder:
+    def __init__(self) -> None:
+        self.buf = bytearray()
+
+    def feed(self, data: bytes) -> None:
+        self.buf.extend(data)
+
+    def next_events(self, esc_timeout: bool = False) -> list[tuple[str, Any]]:
+        events: list[tuple[str, Any]] = []
+        while self.buf:
+            b0 = self.buf[0]
+            if b0 != 0x1B:
+                # UTF-8 / ASCII single char
+                if b0 < 0x80:
+                    del self.buf[0]
+                    events.append(("key", chr(b0)))
+                else:
+                    # Decode UTF-8 multibyte
+                    needed = 2 if (b0 & 0xE0) == 0xC0 else (3 if (b0 & 0xF0) == 0xE0 else 4)
+                    if len(self.buf) < needed:
+                        break
+                    raw_c = bytes(self.buf[:needed])
+                    del self.buf[:needed]
+                    events.append(("key", raw_c.decode("utf-8", "replace")))
+                continue
+
+            # Starts with ESC (0x1B)
+            if len(self.buf) == 1:
+                if esc_timeout:
+                    del self.buf[0]
+                    events.append(("key", "ESC"))
+                break
+
+            b1 = self.buf[1]
+            # SS3: \x1bO<ch>
+            if b1 == ord("O"):
+                if len(self.buf) < 3:
+                    break
+                ch = chr(self.buf[2])
+                del self.buf[:3]
+                ss3_map = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "H": "HOME", "F": "END"}
+                events.append(("key", ss3_map.get(ch, f"SS3_{ch}")))
+                continue
+
+            # CSI: \x1b[...
+            if b1 == ord("["):
+                if len(self.buf) < 3:
+                    break
+                # X10 Mouse: \x1b[M<btn><x><y>
+                if self.buf[2] == ord("M"):
+                    if len(self.buf) < 6:
+                        break
+                    cb = self.buf[3] - 32
+                    cx = max(0, self.buf[4] - 33)
+                    cy = max(0, self.buf[5] - 33)
+                    del self.buf[:6]
+                    if cb == 64:
+                        events.append(("mouse", (64, cx, cy, "M")))
+                    elif cb == 65:
+                        events.append(("mouse", (65, cx, cy, "M")))
+                    elif (cb & 3) == 3:
+                        events.append(("mouse", (0, cx, cy, "m")))
+                    else:
+                        btn = cb & 3
+                        if cb & 32:
+                            btn += 32
+                        events.append(("mouse", (btn, cx, cy, "M")))
+                    continue
+
+                # SGR 1006 Mouse: \x1b[<btn;col;rowM or m
+                if self.buf[2] == ord("<"):
+                    m = re.match(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])", bytes(self.buf))
+                    if m:
+                        btn = int(m.group(1))
+                        mx = max(0, int(m.group(2)) - 1)
+                        my = max(0, int(m.group(3)) - 1)
+                        kind = m.group(4).decode("ascii")
+                        del self.buf[: m.end()]
+                        events.append(("mouse", (btn, mx, my, kind)))
+                        continue
+                    # Incomplete SGR sequence? Wait if buffer < 24 bytes
+                    if len(self.buf) < 24 and not esc_timeout:
+                        break
+
+                # Standard CSI sequence ending in 0x40..0x7E
+                end_idx = None
+                for k in range(2, min(len(self.buf), 32)):
+                    if 0x40 <= self.buf[k] <= 0x7E:
+                        end_idx = k
+                        break
+                if end_idx is None:
+                    if len(self.buf) >= 32 or esc_timeout:
+                        del self.buf[0]
+                        events.append(("key", "ESC"))
+                        continue
+                    break
+
+                seq = bytes(self.buf[: end_idx + 1]).decode("ascii", "replace")
+                del self.buf[: end_idx + 1]
+                final = seq[-1]
+                params = seq[2:-1]
+                if final == "A":
+                    events.append(("key", "UP"))
+                elif final == "B":
+                    events.append(("key", "DOWN"))
+                elif final == "C":
+                    events.append(("key", "RIGHT"))
+                elif final == "D":
+                    events.append(("key", "LEFT"))
+                elif final == "H":
+                    events.append(("key", "HOME"))
+                elif final == "F":
+                    events.append(("key", "END"))
+                elif final == "~":
+                    p0 = params.split(";")[0]
+                    tilde_map = {"1": "HOME", "4": "END", "5": "PGUP", "6": "PGDN", "7": "HOME", "8": "END"}
+                    events.append(("key", tilde_map.get(p0, f"CSI_{seq}")))
+                continue
+
+            # Unknown ESC + char -> treat as ESC then char
+            del self.buf[:2]
+            events.append(("key", "ESC"))
+            events.append(("key", chr(b1)))
+        return events
+
+
+# ── Pure Raw-Terminal ANSI TUI Loop ──────────────────────────────────────────
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            n = os.write(fd, view)
+            view = view[n:]
+        except BlockingIOError:
+            select.select([], [fd], [], 0.05)
+
+
+def _enter_raw_screen(fd: int) -> list[Any]:
+    orig = termios.tcgetattr(fd)
+    tty.setraw(fd)
+    _write_all(sys.stdout.fileno(), b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+    return orig
+
+
+def _leave_raw_screen(fd: int, orig: list[Any] | None) -> None:
+    _write_all(sys.stdout.fileno(), b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l\x1b[0m")
+    if orig is not None:
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, orig)
+        except Exception:
+            pass
+
+
+def _tui_loop(args: argparse.Namespace) -> int:
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    # Keep PTY blocking so stdout writes never hit EAGAIN; select() gates stdin_fd reads!
+    os.set_blocking(stdin_fd, True)
+
+    winch_flag = [False]
+
+    def _on_winch(_signum: int, _frame: Any) -> None:
+        winch_flag[0] = True
+        try:
+            os.write(wake_w, b"w")
+        except OSError:
+            pass
+
+    old_winch = signal.signal(signal.SIGWINCH, _on_winch)
+    orig_termios = _enter_raw_screen(stdin_fd)
+    poller = _Poller(args.url, direct=args.direct, wake_w=wake_w)
+    decoder = _InputDecoder()
+
+    tab_idx = 0
+    if getattr(args, "source", "all") in ("agy", "mcp", "omp"):
+        tab_idx = TABS.index(args.source)
+    elif getattr(args, "source", "all") in ("pi", "tmux"):
+        tab_idx = TABS.index("pitmux")
+
+    view_idx = 0  # 0=Consolidated, 1=Chat, 2=Trace
+    focus_pane = "left"
+    zoomed = False
+    follow = True
+    show_tools = False
+    show_thinking = False
+    show_system = False
+    show_raw_tail = False
+    show_tests = False
+    show_help = False
+    filtering = False
+    filter_text = ""
+
+    collapsed_lanes: set[str] = set()
+    selected_row_key: tuple[str, ...] = ("outputs", "all")
+    list_scroll = 0
+    detail_scroll = 0
+    unread_new = 0
+
+    scroll_state: dict[tuple[str, ...], tuple[int, int]] = {}  # row_key -> (prev_total_lines, last_scroll)
+    line_cache: dict[tuple[Any, ...], list[tuple[str, str]]] = {}
+
+    toast_msg = ""
+    toast_warn = False
+    toast_until = 0.0
+    dragging: str | None = None
+
+    # Hitboxes updated each render
+    tab_hitboxes: list[tuple[int, int, int, int]] = []
+    pill_hitboxes: list[tuple[int, int, int, str]] = []
+    card_hitboxes: list[tuple[int, int, tuple[str, ...], str]] = []
+    geom_cache: dict[str, int] = {"w": 150, "h": 40, "divider_x": 50, "cards_top": 5, "cards_cap": 10, "conv_top": 5, "conv_h": 30, "bot_y": 38, "max_scroll": 0, "max_list_scroll": 0}
+
+    def set_toast(msg: str, warn: bool = False, dur: float = 3.5) -> None:
+        nonlocal toast_msg, toast_warn, toast_until
+        toast_msg = msg
+        toast_warn = warn
+        toast_until = time.monotonic() + dur
+
+    def try_attach_tmux(thread_obj: dict[str, Any] | None) -> None:
+        if not thread_obj:
+            set_toast("No thread selected", warn=True)
+            return
+        sess = str(thread_obj.get("tmux_session") or "").strip()
+        if not sess or not _tmux_session_alive(sess):
+            set_toast("No live tmux pane — press Enter/→ to scroll or l for raw log", warn=True)
+            return
+        _leave_raw_screen(stdin_fd, orig_termios)
+        try:
+            subprocess.run(_attach_tmux_cmd(sess))
+        finally:
+            _enter_raw_screen(stdin_fd)
+            poller.trigger_refresh()
+            set_toast(f"Returned from tmux:{sess}")
+
+    dirty = True
+    last_esc_time = 0.0
+
+    try:
+        while True:
+            now_m = time.monotonic()
+            if toast_msg and now_m >= toast_until:
+                toast_msg = ""
+                dirty = True
+
+            if dirty or winch_flag[0]:
+                winch_flag[0] = False
+                dirty = False
+                tsize = shutil.get_terminal_size((150, 40))
+                w, h = max(56, tsize.columns), max(14, tsize.lines)
+                snap = poller.snapshot()
+                threads = snap["threads"]
+                state = snap["state"]
+                outputs = snap["outputs"]
+                cur_detail = snap["detail"]
+
+                sidebar_rows, hidden_smoke = _build_sidebar_tree(
+                    threads,
+                    tab=TABS[tab_idx],
+                    search_q=filter_text,
+                    show_tests=show_tests,
+                    collapsed_lanes=collapsed_lanes,
+                )
+
+                # Resolve stable row_key -> selected_idx (NEVER shift selection on background re-sort!)
+                selected_idx = 0
+                sel_row: dict[str, Any] | None = None
+                if sidebar_rows:
+                    found_idx = next((i for i, r in enumerate(sidebar_rows) if r["row_key"] == selected_row_key), None)
+                    if found_idx is None:
+                        selected_idx = 0
+                        selected_row_key = sidebar_rows[0]["row_key"]
+                    else:
+                        selected_idx = found_idx
+                    sel_row = sidebar_rows[selected_idx]
+
+                sel_t = sel_row.get("thread") if sel_row else None
+                if sel_t:
+                    poller.set_selected((str(sel_t["source"]), str(sel_t["id"])))
+                else:
+                    poller.set_selected(None)
+
+                # Geometry
+                top_y = 1
+                bot_y = h - 2
+                if zoomed:
+                    left_w = 0
+                    divider_x = -1
+                    right_x = 0
+                    right_w = w
+                else:
+                    left_w = max(44, min(64, int(w * 0.36)))
+                    divider_x = left_w
+                    right_x = left_w + 1
+                    right_w = max(24, w - right_x)
+
+                r_in_x = right_x if not zoomed else 1
+                r_in_w = (right_w - 1) if not zoomed else (w - 2)
+                conv_top = top_y + 4
+                conv_h = max(2, bot_y - conv_top)
+
+                # Cached wrapping for right pane
+                view_mode = VIEW_MODES[view_idx]
+                det_key_sig = snap["detail_key"] if sel_t and snap["detail_key"] == (sel_t.get("source"), sel_t.get("id")) else None
+                c_key = (
+                    selected_row_key,
+                    snap["detail_ver"] if det_key_sig else 0,
+                    snap["outputs_ver"],
+                    snap["threads_ver"],
+                    r_in_w,
+                    view_mode,
+                    show_tools,
+                    show_thinking,
+                    show_system,
+                    show_raw_tail,
+                )
+                det_lines = line_cache.get(c_key)
+                if det_lines is None:
+                    det_lines = _build_right_pane_lines(
+                        sel_row,
+                        cur_detail if det_key_sig else None,
+                        outputs,
+                        threads,
+                        r_in_w,
+                        view_mode,
+                        show_tools,
+                        show_thinking,
+                        show_system,
+                        show_raw_tail,
+                    )
+                    if len(line_cache) > 48:
+                        line_cache.clear()
+                    line_cache[c_key] = det_lines
+
+                total_ln = max(1, len(det_lines))
+                max_scroll = max(0, total_ln - conv_h)
+
+                prev_entry = scroll_state.get(selected_row_key)
+                if prev_entry is None:
+                    # First time viewing this thread/lane -> start at BOTTOM (latest outputs!)
+                    detail_scroll = max_scroll
+                    follow = True
+                    unread_new = 0
+                else:
+                    prev_tot, _ = prev_entry
+                    if follow:
+                        detail_scroll = max_scroll
+                        unread_new = 0
+                    else:
+                        detail_scroll = max(0, min(detail_scroll, max_scroll))
+                        if total_ln > prev_tot:
+                            unread_new += (total_ln - prev_tot)
+                scroll_state[selected_row_key] = (total_ln, detail_scroll)
+
+                # Build frame buffer
+                out_buf: list[str] = ["\x1b[?2026h\x1b[H"]
+
+                def put(y: int, x: int, txt: str) -> None:
+                    out_buf.append(f"\x1b[{y + 1};{x + 1}H{txt}")
+
+                # ── 1. Top Live Serving HUD (row 0) ───────────────────────────
+                engines = state.get("engines") or []
+                by_id = {str(e.get("id") or ""): e for e in engines}
+                non_smoke = [t for t in threads if t.get("source") == "agy" or not is_smoke_test(t)]
+                act_cnt = sum(1 for t in non_smoke if str(t.get("status") or "").lower() in ("active", "running", "working", "in_flight"))
+
+                hud_parts: list[str] = ["\x1b[1;38;5;232;48;5;45m AGENTS \x1b[0;48;5;236;38;5;255m"]
+                q4 = by_id.get("gpu1-sglang")
+                if q4:
+                    up = bool(q4.get("up"))
+                    c = "\x1b[1;38;5;46;48;5;236m" if up else "\x1b[1;38;5;203;48;5;236m"
+                    tps = f" {q4['decode_tokps']:.0f}t/s" if up and isinstance(q4.get("decode_tokps"), (int, float)) else ""
+                    reqs = f" {q4.get('running_reqs',0)}/{q4.get('max_running_reqs',32)}" if up else ""
+                    kv_s = f" KV {_fmt_tok_m(q4.get('kv_gpu_tokens'))}+{_fmt_tok_m(q4.get('kv_host_tokens'))}" if up and q4.get("kv_gpu_tokens") else ""
+                    fr = f" {_fmt_gib(q4.get('gpu_free_mib'))}free" if q4.get("gpu_free_mib") is not None else ""
+                    hud_parts.append(f" {c}GPU1 Qwen4 :8014 {'●UP' if up else '○DN'}{tps}{reqs}{kv_s}{fr}\x1b[0;48;5;236;38;5;255m")
+                fn = by_id.get("gpu2-flashnext")
+                if fn:
+                    up = bool(fn.get("up"))
+                    c = "\x1b[1;38;5;46;48;5;236m" if up else "\x1b[1;38;5;203;48;5;236m"
+                    tps = f" {fn['decode_tokps']:.0f}t/s" if up and isinstance(fn.get("decode_tokps"), (int, float)) else ""
+                    reqs = f" {fn.get('running_reqs',0)}/{fn.get('max_running_reqs',8)}" if up else ""
+                    fr = f" {_fmt_gib(fn.get('gpu_free_mib'))}free" if fn.get("gpu_free_mib") is not None else ""
+                    hud_parts.append(f" │ {c}GPU2 Flash-Next :8012 {'●UP' if up else '○DN'}{tps}{reqs}{fr}\x1b[0;48;5;236;38;5;255m")
+                cas = by_id.get("cascade-8020")
+                if cas:
+                    up = bool(cas.get("up"))
+                    c = "\x1b[1;38;5;46;48;5;236m" if up else "\x1b[1;38;5;203;48;5;236m"
+                    hud_parts.append(f" │ {c}Cascade :8020 {'●UP' if up else '○DN'}\x1b[0;48;5;236;38;5;255m")
+                hud_parts.append(f" │ \x1b[1;38;5;226;48;5;236mActive:{act_cnt}/{len(non_smoke)}\x1b[0;48;5;236;38;5;255m")
+                if follow:
+                    hud_parts.append(" │ \x1b[1;38;5;232;48;5;42m [FOLLOW] \x1b[0;48;5;236;38;5;255m")
+
+                put(0, 0, "\x1b[48;5;236m" + " " * w + "\x1b[0m")
+                put(0, 0, "".join(hud_parts) + "\x1b[0m")
+
+                # ── 2. Pane Borders ───────────────────────────────────────────
+                b_l = "\x1b[1;38;5;51m" if focus_pane == "left" else "\x1b[38;5;240m"
+                b_r = "\x1b[1;38;5;51m" if (focus_pane == "right" or zoomed) else "\x1b[38;5;240m"
+                b_m = "\x1b[38;5;240m"
+
+                if zoomed:
+                    put(top_y, 0, f"{b_r}┌" + "─" * (w - 2) + f"┐{_S_RESET}")
+                    put(bot_y, 0, f"{b_r}└" + "─" * (w - 2) + f"┘{_S_RESET}")
+                    put(top_y, 2, f"{b_r} [ZOOMED: RIGHT · ↑↓/PgUp/PgDn scroll · z unzoom] {_S_RESET}")
+                else:
+                    put(top_y, 0, f"{b_l}┌" + "─" * (left_w - 1) + f"{b_m}┬{b_r}" + "─" * (right_w - 1) + f"┐{_S_RESET}")
+                    put(bot_y, 0, f"{b_l}└" + "─" * (left_w - 1) + f"{b_m}┴{b_r}" + "─" * (right_w - 1) + f"┘{_S_RESET}")
+                    if focus_pane == "left":
+                        put(top_y, 2, f"{b_l} THREADS [ACTIVE · ↑↓ nav · Enter/→ right] {_S_RESET}")
+                        put(top_y, divider_x + 2, f"{_S_DIM} CONVERSATION [PgUp/PgDn or → to focus] {_S_RESET}")
+                    else:
+                        put(top_y, 2, f"{_S_DIM} THREADS [←/Tab back] {_S_RESET}")
+                        put(top_y, divider_x + 2, f"{b_r} [ACTIVE: RIGHT · ↑↓/PgUp/PgDn scroll · ←/Tab back] {_S_RESET}")
+
+                # ── 3. Left Sidebar ───────────────────────────────────────────
+                tab_hitboxes.clear()
+                pill_hitboxes.clear()
+                card_hitboxes.clear()
+                cards_top = top_y + 4
+                cards_h = max(2, bot_y - cards_top)
+                cards_cap = max(1, cards_h // 2)
+                max_list_scroll = max(0, len(sidebar_rows) - cards_cap)
+
+                if not zoomed:
+                    l_in_w = left_w - 1
+                    # Row top_y + 1: Tabs
+                    put(top_y + 1, 0, f"{b_l}│{_S_RESET}" + " " * l_in_w + f"{b_m}│{_S_RESET}")
+                    tx = 2
+                    for i, tb in enumerate(TABS):
+                        lbl = f"[{i+1}]{TAB_LABELS[tb]}"
+                        if tx + disp_width(lbl) >= divider_x:
+                            break
+                        style = "\x1b[1;38;5;232;48;5;45m" if i == tab_idx else "\x1b[38;5;244m"
+                        put(top_y + 1, tx, f"{style}{lbl}{_S_RESET}")
+                        tab_hitboxes.append((top_y + 1, tx, tx + disp_width(lbl) - 1, i))
+                        tx += disp_width(lbl) + 1
+
+                    # Row top_y + 2: Search + [x]Tests pill
+                    put(top_y + 2, 0, f"{b_l}│{_S_RESET}" + " " * l_in_w + f"{b_m}│{_S_RESET}")
+                    tst_lbl = f"[x]Tests:{'ON' if show_tests else f'{hidden_smoke}hid'}"
+                    tst_x = max(2, divider_x - len(tst_lbl) - 1)
+                    tst_sty = "\x1b[1;38;5;220m" if show_tests else _S_DIM
+                    put(top_y + 2, tst_x, f"{tst_sty}{tst_lbl}{_S_RESET}")
+                    pill_hitboxes.append((top_y + 2, tst_x, tst_x + len(tst_lbl) - 1, "tests"))
+
+                    s_max = max(8, tst_x - 3)
+                    if filtering:
+                        put(top_y + 2, 1, f"{_S_AMBER}{clip_str(f' / {filter_text}▌', s_max)}{_S_RESET}")
+                    elif filter_text:
+                        put(top_y + 2, 1, f"{_S_CYAN}{clip_str(f' 🔍 {filter_text} ({len(sidebar_rows)})', s_max)}{_S_RESET}")
+                    else:
+                        via_s = snap["via"]
+                        put(top_y + 2, 1, f"{_S_DIM}{clip_str(f' / search · [{via_s}]', s_max)}{_S_RESET}")
+
+                    # Row top_y + 3: Divider
+                    put(top_y + 3, 0, f"{b_l}├" + "─" * l_in_w + f"┤{_S_RESET}")
+
+                    if selected_idx < list_scroll:
+                        list_scroll = selected_idx
+                    elif selected_idx >= list_scroll + cards_cap:
+                        list_scroll = selected_idx - cards_cap + 1
+                    list_scroll = max(0, min(list_scroll, max_list_scroll))
+
+                    # Clear sidebar body
+                    for ry in range(cards_top, bot_y):
+                        put(ry, 0, f"{b_l}│{_S_RESET}" + " " * l_in_w + f"{b_m}│{_S_RESET}")
+
+                    if not sidebar_rows:
+                        put(cards_top + 1, 2, f"{_S_DIM}No matching threads.{_S_RESET}")
+                    else:
+                        for slot in range(cards_cap):
+                            ridx = list_scroll + slot
+                            if ridx >= len(sidebar_rows):
+                                break
+                            cy = cards_top + slot * 2
+                            if cy + 1 >= bot_y:
+                                break
+                            row = sidebar_rows[ridx]
+                            is_sel = (ridx == selected_idx)
+                            rk = row["row_key"]
+
+                            if row["kind"] == "outputs":
+                                bg = "\x1b[1;38;5;232;48;5;42m" if is_sel else "\x1b[1;38;5;42;48;5;235m"
+                                put(cy, 1, f"{bg}{pad_disp(' ' + row['title'], l_in_w)}{_S_RESET}")
+                                put(cy + 1, 1, f"{bg}{pad_disp('   ' + row['subtitle'], l_in_w)}{_S_RESET}")
+                                card_hitboxes.append((cy, cy + 1, rk, "outputs"))
+                            elif row["kind"] == "lane":
+                                caret = "▸" if row["collapsed"] else "▾"
+                                lid8 = row["lane_id"][:8]
+                                cnt_s = f"({row['active_cnt']}act/{row['total_cnt']})" if row["active_cnt"] else f"({row['total_cnt']})"
+                                age_s = fmt_age(None, row["mtime"])
+                                bg = "\x1b[1;38;5;232;48;5;39m" if is_sel else "\x1b[1;38;5;159;48;5;235m"
+                                l1 = f" {caret} ★ {clip_str(row['title'], max(8, l_in_w - len(age_s) - 6))}"
+                                l1_pad = pad_disp(l1, max(1, l_in_w - len(age_s) - 1)) + f"{age_s} "
+                                l2_pad = pad_disp(f"   [{lid8}] {cnt_s} · c:fold · Enter:view", l_in_w)
+                                put(cy, 1, f"{bg}{l1_pad}{_S_RESET}")
+                                put(cy + 1, 1, f"{bg}{l2_pad}{_S_RESET}")
+                                card_hitboxes.append((cy, cy + 1, rk, "lane"))
+                            else:
+                                t = row["thread"]
+                                st = str(t.get("status") or "").lower()
+                                if any(k in st for k in ("err", "fail", "hung", "cancel")):
+                                    dot, st_c = "✖", _S_RED
+                                elif st in ("running", "working", "in_flight", "active"):
+                                    dot, st_c = "●", _S_GREEN
+                                elif st in ("done", "pass", "ready_for_app", "returned", "returned_to_app"):
+                                    dot, st_c = "●", _S_CYAN
+                                else:
+                                    dot, st_c = "○", _S_DIM
+
+                                age_s = fmt_age(t.get("elapsed_s"), t.get("mtime"))
+                                indent = ("  └─ " if row["is_last_child"] else "  ├─ ") if row["indented"] else " "
+                                src_s = str(t.get("source") or "")
+                                raw_title = redact_secrets(t.get("title") or t.get("id") or "")
+                                if src_s == "mcp":
+                                    raw_title = re.sub(r"^sub-[0-9a-f]+\s*·\s*", "", raw_title)
+                                l1_txt = clip_str(f"[{src_s}] {raw_title}", max(6, l_in_w - len(indent) - len(age_s) - 4))
+                                mod_s = short_model(t.get("model"), t.get("backend"))
+                                tmux_s = str(t.get("tmux_session") or "")
+                                l2_bits = [b for b in (mod_s, f"⌘ tmux:{tmux_s}" if tmux_s else "") if b and b != "-"]
+                                l2_txt = " · ".join(l2_bits) or src_s
+                                l2_indent = "     " if row["indented"] else "   "
+
+                                if is_sel:
+                                    bg = "\x1b[1;38;5;255;48;5;238m"
+                                    r1 = pad_disp(f"{indent}{dot} {l1_txt}", max(1, l_in_w - len(age_s) - 1)) + f"{age_s} "
+                                    r2 = pad_disp(f"{l2_indent}{l2_txt}", l_in_w)
+                                    put(cy, 1, f"{bg}{r1}{_S_RESET}")
+                                    put(cy + 1, 1, f"{bg}{r2}{_S_RESET}")
+                                else:
+                                    r1_left = f"{_S_DIM}{indent}{st_c}{dot} {_S_BOLD}{l1_txt}{_S_RESET}"
+                                    put(cy, 1, r1_left)
+                                    put(cy, 1 + l_in_w - len(age_s) - 1, f"{_S_DIM}{age_s}{_S_RESET}")
+                                    c2 = _S_GREEN if tmux_s else _S_DIM
+                                    put(cy + 1, 1, f"{c2}{clip_keep_indent(l2_indent + l2_txt, l_in_w)}{_S_RESET}")
+                                card_hitboxes.append((cy, cy + 1, rk, "item"))
+
+                    # Left sidebar scrollbar on divider_x when scrollable
+                    if len(sidebar_rows) > cards_cap and cards_h >= 2:
+                        l_sb_h = max(1, int(round(cards_h * cards_cap / len(sidebar_rows))))
+                        l_sb_y = cards_top + int(round((cards_h - l_sb_h) * (list_scroll / max(1, max_list_scroll))))
+                        for ry in range(cards_top, bot_y):
+                            ch_lsb = "█" if l_sb_y <= ry < l_sb_y + l_sb_h else "│"
+                            put(ry, divider_x, f"{_S_CYAN if ch_lsb == '█' else b_m}{ch_lsb}{_S_RESET}")
+
+                # ── 4. Right Conversation Pane ────────────────────────────────
+                det_t = (cur_detail or {}).get("thread") or sel_t or {}
+                det_meta = (cur_detail or {}).get("meta") or {}
+                det_tmux = str(det_t.get("tmux_session") or "").strip()
+
+                # Sticky Header Rows (top_y+1, top_y+2, top_y+3)
+                for hy in (top_y + 1, top_y + 2):
+                    put(hy, r_in_x, " " * r_in_w + f"{b_r}│{_S_RESET}")
+
+                if sel_row and sel_row["kind"] == "outputs":
+                    r_title = "★ ALL OUTPUTS — Consolidated Chronological Feed (Latest at Bottom)"
+                    r_meta = f"mode={view_mode} · {len(outputs)} outputs · non-smoke · redacted"
+                else:
+                    src_s = str(det_t.get("source") or ("agy" if sel_row and sel_row["kind"] == "lane" else "-"))
+                    parent_lbl = det_t.get("agy_lane_title") or ""
+                    p8 = (det_t.get("agy_lane_id") or "")[:8]
+                    t_str = redact_secrets(det_t.get("title") or (sel_row["title"] if sel_row and sel_row["kind"] == "lane" else ""))
+                    pfx = f"★ {clip_str(parent_lbl, 24)} [{p8}] › " if (parent_lbl and src_s != "agy") else f"[{src_s}] "
+                    r_title = pfx + t_str
+                    r_meta = f"st={det_t.get('status') or '-'} · model={det_t.get('model') or det_t.get('backend') or '-'} · turns={det_t.get('turn_count', 0)} · tools={det_t.get('tool_calls_count', 0)}"
+                    if det_meta.get("output_sha16"):
+                        r_meta += f" · sha16={det_meta['output_sha16']}"
+
+                # Right-side clickable pills in header
+                rx_cursor = w - 2
+                if det_tmux:
+                    a_pill = f" [a]Attach:{clip_str(det_tmux, 18)} "
+                    ax = rx_cursor - disp_width(a_pill)
+                    if ax > r_in_x + 12:
+                        put(top_y + 1, ax, f"\x1b[1;38;5;232;48;5;42m{a_pill}{_S_RESET}")
+                        pill_hitboxes.append((top_y + 1, ax, ax + disp_width(a_pill) - 1, "attach"))
+                        rx_cursor = ax - 1
+
+                v_pill = f" [v]{view_mode} "
+                vx = rx_cursor - disp_width(v_pill)
+                if vx > r_in_x + 12:
+                    put(top_y + 1, vx, f"\x1b[1;38;5;232;48;5;51m{v_pill}{_S_RESET}")
+                    pill_hitboxes.append((top_y + 1, vx, vx + disp_width(v_pill) - 1, "view"))
+                    rx_cursor = vx - 1
+
+                o_pill = f" [o]Tools:{'ON' if show_tools else 'off'} "
+                ox = rx_cursor - disp_width(o_pill)
+                if ox > r_in_x + 10:
+                    o_sty = "\x1b[1;38;5;232;48;5;220m" if show_tools else "\x1b[38;5;244;48;5;235m"
+                    put(top_y + 2, ox, f"{o_sty}{o_pill}{_S_RESET}")
+                    pill_hitboxes.append((top_y + 2, ox, ox + disp_width(o_pill) - 1, "tools"))
+
+                put(top_y + 1, r_in_x + 1, f"{_S_BOLD}{clip_str(r_title, max(12, rx_cursor - r_in_x - 2))}{_S_RESET}")
+                put(top_y + 2, r_in_x + 1, f"{_S_CYAN}{clip_str(r_meta, max(12, r_in_w - 26))}{_S_RESET}")
+
+                sep_l = "├" if zoomed else "┼"
+                put(top_y + 3, r_in_x - 1, f"{b_r}{sep_l}" + "─" * r_in_w + f"┤{_S_RESET}")
+
+                # Conversation Body + Right Scrollbar
+                thumb_h = max(1, int(round(conv_h * conv_h / total_ln))) if total_ln > conv_h else conv_h
+                thumb_y = conv_top + int(round((conv_h - thumb_h) * (detail_scroll / max(1, max_scroll)))) if max_scroll > 0 else conv_top
+                for row_i in range(conv_h):
+                    ry = conv_top + row_i
+                    li = detail_scroll + row_i
+                    if li < len(det_lines):
+                        txt, col = det_lines[li]
+                        line_str = pad_disp(txt, r_in_w - 1)
+                        put(ry, r_in_x, f"{col}{line_str}{_S_RESET} ")
+                    else:
+                        put(ry, r_in_x, " " * r_in_w)
+                    ch_sb = "█" if (total_ln > conv_h and thumb_y <= ry < thumb_y + thumb_h) else "│"
+                    put(ry, w - 1, f"{_S_CYAN if ch_sb == '█' else b_r}{ch_sb}{_S_RESET}")
+
+                end_ln = min(total_ln, detail_scroll + conv_h)
+                new_badge = f" ↓{unread_new} new·G " if (unread_new > 0 and not follow) else ""
+                ln_badge = f"{new_badge} Lines {detail_scroll + 1}-{end_ln} / {total_ln} "
+                if right_w > len(ln_badge) + 6:
+                    put(bot_y, w - len(ln_badge) - 2, f"{_S_CYAN}{ln_badge}{_S_RESET}")
+
+                # ── 5. Bottom Keybar (row h-1) ────────────────────────────────
+                put(h - 1, 0, "\x1b[48;5;236m" + " " * w + "\x1b[0m")
+                if toast_msg:
+                    tc = "\x1b[1;38;5;220;48;5;236m" if toast_warn else "\x1b[1;38;5;46;48;5;236m"
+                    put(h - 1, 1, f"{tc}{clip_str(toast_msg, w - 2)}{_S_RESET}")
+                else:
+                    bar = (
+                        f" v:{view_mode} · o:Tool={'ON' if show_tools else 'off'} · f:Follow={'ON' if follow else 'off'} │ "
+                        "[1-7]Tab [Enter/→]Right [PgUp/PgDn/Space]Scroll [←/Tab]Back [a]Attach [z]Zoom [x]Tests [?]Help [q]Quit"
+                    )
+                    put(h - 1, 0, f"\x1b[38;5;250;48;5;236m{clip_str(bar, w - 1)}{_S_RESET}")
+
+                # ── 6. Help Modal Overlay ─────────────────────────────────────
+                if show_help:
+                    mw = min(76, w - 4)
+                    mh = min(22, h - 4)
+                    if mw >= 40 and mh >= 12:
+                        y0, x0 = (h - mh) // 2, (w - mw) // 2
+                        put(y0, x0, f"{_S_CYAN}┌" + "─" * (mw - 2) + f"┐{_S_RESET}")
+                        for dy in range(1, mh - 1):
+                            put(y0 + dy, x0, f"{_S_CYAN}│\x1b[48;5;236m" + " " * (mw - 2) + f"{_S_CYAN}│{_S_RESET}")
+                        put(y0 + mh - 1, x0, f"{_S_CYAN}└" + "─" * (mw - 2) + f"┘{_S_RESET}")
+                        put(y0, x0 + 2, "\x1b[1;38;5;232;48;5;45m AGENTS V3 — Controls & Mouse \x1b[0m")
+                        help_rows = [
+                            ("1..7", "Tabs: AGY Tree / Outputs / Active / AGY / MCP / omp / Pi/tmux"),
+                            ("↑/↓, j/k", "Navigate sidebar (left) or scroll 3 lines (right)"),
+                            ("Enter / →", "Focus Right Pane · ← / Tab switches back"),
+                            ("PgUp/PgDn", "ALWAYS scroll Right Pane (also Space, b, g/Home, G/End)"),
+                            ("Mouse", "SGR-1006 wheel, click tabs/cards/pills, DRAG right scrollbar!"),
+                            ("v", "Cycle View Mode: Consolidated / Chat / Trace"),
+                            ("o / t / s", "Toggle Tools (o) · Thinking (t) · System (s) · Raw tail (l)"),
+                            ("x / c / f", "Toggle Smoke Tests (x) · Fold Lane (c) · Follow bottom (f)"),
+                            ("a / z / /", "Attach tmux (a) · Zoom (z) · Search (/) · Refresh (r) · Quit (q)"),
+                        ]
+                        for i, (hk, hd) in enumerate(help_rows):
+                            if y0 + 2 + i >= y0 + mh - 2:
+                                break
+                            put(y0 + 2 + i, x0 + 3, f"\x1b[1;38;5;51;48;5;236m{hk:11s}\x1b[38;5;255;48;5;236m {clip_str(hd, mw - 17)}{_S_RESET}")
+                        put(y0 + mh - 2, x0 + 3, "\x1b[38;5;244;48;5;236mPress any key or click to close…\x1b[0m")
+
+                geom_cache.update({
+                    "w": w, "h": h, "divider_x": divider_x, "cards_top": cards_top,
+                    "cards_cap": cards_cap, "conv_top": conv_top, "conv_h": conv_h,
+                    "bot_y": bot_y, "max_scroll": max_scroll, "max_list_scroll": max_list_scroll,
+                    "sidebar_len": len(sidebar_rows), "total_ln": total_ln,
+                })
+                out_buf.append("\x1b[?2026l")
+                _write_all(stdout_fd, "".join(out_buf).encode("utf-8", "replace"))
+
+            # ── Event-Driven Wait (ZERO Idle CPU Spin!) ───────────────────────
+            timeout_s = 0.03 if decoder.buf == b"\x1b" else 0.25
+            rlist, _, _ = select.select([stdin_fd, wake_r], [], [], timeout_s)
+            if wake_r in rlist:
+                try:
+                    os.read(wake_r, 1024)
+                except OSError:
+                    pass
+                dirty = True
+
+            if stdin_fd in rlist:
+                try:
+                    chunk = os.read(stdin_fd, 4096)
+                    if chunk:
+                        decoder.feed(chunk)
+                        last_esc_time = time.monotonic()
+                except OSError:
+                    pass
+
+            esc_timed_out = bool(decoder.buf) and (time.monotonic() - last_esc_time >= 0.025)
+            events = decoder.next_events(esc_timeout=esc_timed_out)
+            if not events:
+                continue
+
+            dirty = True
+            g = geom_cache
+            for ev_type, ev_val in events:
+                if show_help:
+                    show_help = False
+                    continue
+
+                if ev_type == "mouse":
+                    btn, mx, my, mkind = ev_val
+                    if mkind == "m":
+                        dragging = None
+                        continue
+
+                    # Scrollbar dragging
+                    if btn == 32 and dragging == "right_sb":
+                        span = max(1, g["conv_h"] - 1)
+                        frac = max(0.0, min(1.0, (my - g["conv_top"]) / span))
+                        detail_scroll = int(round(frac * g["max_scroll"]))
+                        follow = (detail_scroll >= g["max_scroll"])
+                        if follow:
+                            unread_new = 0
+                        scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+                        continue
+                    if btn == 32 and dragging == "left_sb" and not zoomed:
+                        span = max(1, g["bot_y"] - g["cards_top"] - 1)
+                        frac = max(0.0, min(1.0, (my - g["cards_top"]) / span))
+                        list_scroll = int(round(frac * g["max_list_scroll"]))
+                        continue
+
+                    # Wheel UP / DOWN (SGR 64/65)
+                    if btn == 64:
+                        if not zoomed and g["divider_x"] >= 0 and mx < g["divider_x"]:
+                            list_scroll = max(0, list_scroll - 3)
+                        else:
+                            follow = False
+                            detail_scroll = max(0, detail_scroll - 6)
+                            scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+                        continue
+                    if btn == 65:
+                        if not zoomed and g["divider_x"] >= 0 and mx < g["divider_x"]:
+                            list_scroll = min(g["max_list_scroll"], list_scroll + 3)
+                        else:
+                            detail_scroll = min(g["max_scroll"], detail_scroll + 6)
+                            if detail_scroll >= g["max_scroll"]:
+                                follow = True
+                                unread_new = 0
+                            scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+                        continue
+
+                    # Left press (btn == 0)
+                    if btn == 0 and mkind == "M":
+                        # Right scrollbar click + start drag
+                        if mx in (g["w"] - 2, g["w"] - 1) and g["conv_top"] <= my < g["bot_y"]:
+                            dragging = "right_sb"
+                            span = max(1, g["conv_h"] - 1)
+                            frac = max(0.0, min(1.0, (my - g["conv_top"]) / span))
+                            detail_scroll = int(round(frac * g["max_scroll"]))
+                            follow = (detail_scroll >= g["max_scroll"])
+                            if follow:
+                                unread_new = 0
+                            scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+                            continue
+
+                        # Left scrollbar click + start drag
+                        if not zoomed and g["divider_x"] >= 0 and mx in (g["divider_x"] - 1, g["divider_x"]) and g["cards_top"] <= my < g["bot_y"]:
+                            dragging = "left_sb"
+                            span = max(1, g["bot_y"] - g["cards_top"] - 1)
+                            frac = max(0.0, min(1.0, (my - g["cards_top"]) / span))
+                            list_scroll = int(round(frac * g["max_list_scroll"]))
+                            continue
+
+                        # Pills (Tests / View / Tools / Attach)
+                        hit_pill = None
+                        for py, x1, x2, p_act in pill_hitboxes:
+                            if my == py and x1 <= mx <= x2:
+                                hit_pill = p_act
+                                break
+                        if hit_pill == "tests":
+                            show_tests = not show_tests
+                            continue
+                        if hit_pill == "view":
+                            view_idx = (view_idx + 1) % len(VIEW_MODES)
+                            continue
+                        if hit_pill == "tools":
+                            show_tools = not show_tools
+                            continue
+                        if hit_pill == "attach":
+                            try_attach_tmux(det_t or sel_t)
+                            continue
+
+                        # Tabs
+                        hit_tab = None
+                        for ty, x1, x2, tidx in tab_hitboxes:
+                            if my == ty and x1 <= mx <= x2:
+                                hit_tab = tidx
+                                break
+                        if hit_tab is not None:
+                            tab_idx = hit_tab
+                            list_scroll = 0
+                            continue
+
+                        # Sidebar cards or Right pane focus
+                        if not zoomed and g["divider_x"] >= 0 and mx < g["divider_x"]:
+                            focus_pane = "left"
+                            for y1, y2, rk, rkind in card_hitboxes:
+                                if y1 <= my <= y2:
+                                    if rkind == "lane" and (mx <= 3 or rk == selected_row_key):
+                                        lid = str(rk[1])
+                                        if lid in collapsed_lanes:
+                                            collapsed_lanes.remove(lid)
+                                        else:
+                                            collapsed_lanes.add(lid)
+                                    selected_row_key = rk
+                                    break
+                        elif mx > g["divider_x"]:
+                            focus_pane = "right"
+                    continue
+
+                # Keyboard event
+                k = ev_val
+                if filtering:
+                    if k in ("\r", "\n"):
+                        filtering = False
+                    elif k == "ESC":
+                        filtering = False
+                        filter_text = ""
+                    elif k in ("\x7f", "\x08"):
+                        filter_text = filter_text[:-1]
+                    elif len(k) == 1 and 32 <= ord(k) <= 126:
+                        filter_text += k
+                    continue
+
+                if k in ("q", "Q", "\x03"):
+                    return 0
+                if k == "?":
+                    show_help = True
+                elif k == "ESC":
+                    if filter_text:
+                        filter_text = ""
+                elif k == "/":
+                    filtering = True
+                elif k == "\t":
+                    if not zoomed:
+                        focus_pane = "right" if focus_pane == "left" else "left"
+                elif k in ("RIGHT", "\r", "\n"):
+                    if not zoomed:
+                        focus_pane = "right"
+                elif k == "LEFT":
+                    if not zoomed:
+                        focus_pane = "left"
+                elif k == "v":
+                    view_idx = (view_idx + 1) % len(VIEW_MODES)
+                    set_toast(f"View mode: {VIEW_MODES[view_idx]}")
+                elif k == "c":
+                    if selected_row_key[0] == "lane":
+                        lid = str(selected_row_key[1])
+                    elif sel_t and sel_t.get("agy_lane_id"):
+                        lid = str(sel_t["agy_lane_id"])
+                    else:
+                        lid = ""
+                    if lid:
+                        if lid in collapsed_lanes:
+                            collapsed_lanes.remove(lid)
+                        else:
+                            collapsed_lanes.add(lid)
+                elif k == "x":
+                    show_tests = not show_tests
+                    set_toast(f"Smoke tests {'SHOWN' if show_tests else 'HIDDEN'}")
+                elif k == "z":
+                    zoomed = not zoomed
+                    if zoomed:
+                        focus_pane = "right"
+                elif k == "f":
+                    follow = not follow
+                    if follow:
+                        detail_scroll = g["max_scroll"]
+                        unread_new = 0
+                        scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+                    set_toast(f"Follow {'ON (pinned to latest)' if follow else 'OFF'}")
+                elif k == "o":
+                    show_tools = not show_tools
+                elif k == "t":
+                    show_thinking = not show_thinking
+                elif k == "s":
+                    show_system = not show_system
+                elif k == "l":
+                    show_raw_tail = not show_raw_tail
+                elif k == "r":
+                    poller.trigger_refresh()
+                    set_toast("Refreshing…")
+                elif k == "a":
+                    try_attach_tmux(det_t or sel_t)
+                elif len(k) == 1 and "1" <= k <= "7":
+                    tab_idx = ord(k) - ord("1")
+                    list_scroll = 0
+                elif k in ("DOWN", "j"):
+                    if focus_pane == "right" or zoomed:
+                        detail_scroll = min(g["max_scroll"], detail_scroll + 3)
+                        if detail_scroll >= g["max_scroll"]:
+                            follow = True
+                            unread_new = 0
+                        scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+                    elif sidebar_rows:
+                        nxt = min(len(sidebar_rows) - 1, selected_idx + 1)
+                        selected_row_key = sidebar_rows[nxt]["row_key"]
+                elif k in ("UP", "k"):
+                    if focus_pane == "right" or zoomed:
+                        follow = False
+                        detail_scroll = max(0, detail_scroll - 3)
+                        scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+                    elif sidebar_rows:
+                        prv = max(0, selected_idx - 1)
+                        selected_row_key = sidebar_rows[prv]["row_key"]
+                elif k in ("PGDN", " ", "J", "\x04"):  # Full page or half-page scroll down
+                    step = max(4, (g["conv_h"] - 2) // (2 if k == "\x04" else 1))
+                    detail_scroll = min(g["max_scroll"], detail_scroll + step)
+                    if detail_scroll >= g["max_scroll"]:
+                        follow = True
+                        unread_new = 0
+                    scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+                elif k in ("PGUP", "b", "K", "\x15"):  # Full page or half-page scroll up
+                    step = max(4, (g["conv_h"] - 2) // (2 if k == "\x15" else 1))
+                    follow = False
+                    detail_scroll = max(0, detail_scroll - step)
+                    scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+                elif k in ("g", "HOME"):
+                    follow = False
+                    detail_scroll = 0
+                    scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+                elif k in ("G", "END"):
+                    follow = True
+                    detail_scroll = g["max_scroll"]
+                    unread_new = 0
+                    scroll_state[selected_row_key] = (g.get("total_ln", 1), detail_scroll)
+    finally:
+        poller.stop()
+        _leave_raw_screen(stdin_fd, orig_termios)
+        os.set_blocking(stdin_fd, True)
+        signal.signal(signal.SIGWINCH, old_winch)
+        for fd_c in (wake_r, wake_w):
+            try:
+                os.close(fd_c)
+            except OSError:
+                pass
+
+
+def cmd_tui(args: argparse.Namespace) -> int:
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except Exception:
+        pass
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        args.limit = 25
+        args.json = False
+        args.all_tests = False
+        return cmd_list(args)
+    return _tui_loop(args)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--url", default=argparse.SUPPRESS, help=f"local-swarm-ui URL (default: {DEFAULT_UI_URL})")
+    common.add_argument("--direct", action="store_true", default=argparse.SUPPRESS, help="Bypass HTTP API and read local files directly")
+    common.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS, help="Disable ANSI colors in CLI output")
+
+    p = argparse.ArgumentParser(
+        prog="agents",
+        description="AGY-App-grade SSH terminal browser & CLI for local auto-routed agent threads (V3).",
+    )
+    p.add_argument("--url", default=DEFAULT_UI_URL, help=f"local-swarm-ui URL (default: {DEFAULT_UI_URL})")
+    p.add_argument("--direct", action="store_true", help="Bypass HTTP API and read local files directly")
+    p.add_argument("--no-color", action="store_true", help="Disable ANSI colors in CLI output")
+    p.add_argument("--source", default="all", choices=CLI_SOURCES, help="Initial tab in TUI")
+
+    sub = p.add_subparsers(dest="subcmd")
+
+    p_list = sub.add_parser("list", parents=[common], help="List local agent threads (smoke tests hidden by default)")
+    p_list.add_argument("--source", default="all", choices=CLI_SOURCES, help="Filter by source")
+    p_list.add_argument("--limit", type=int, default=25, help="Max threads to list (default: 25)")
+    p_list.add_argument("--all-tests", action="store_true", help="Include smoke-test / PONG threads")
+    p_list.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_show = sub.add_parser("show", parents=[common], help="Show executive summary & conversation for a thread")
+    p_show.add_argument("id", help="Thread ID, source:id, prefix, or tmux session name")
+    p_show.add_argument("--tail", type=int, default=25, help="Lines of raw log tail when --tools enabled")
+    p_show.add_argument("--thinking", action="store_true", help="Expand thinking blocks")
+    p_show.add_argument("--tools", action="store_true", help="Expand full tool outputs & raw log tail")
+    p_show.add_argument("--system", action="store_true", help="Show system prompt turns")
+    p_show.add_argument("--no-thinking", action="store_true", help="(Compat) keep thinking collapsed")
+    p_show.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_tail = sub.add_parser("tail", parents=[common], help="Live streaming follow for a thread")
+    p_tail.add_argument("id", help="Thread ID, source:id, prefix, or tmux session name")
+    p_tail.add_argument("--tail", type=int, default=30, help="Lines of raw log tail (default: 30)")
+    p_tail.add_argument("-f", "--follow", action="store_true", help="Stream updates (default)")
+    p_tail.add_argument("--once", action="store_true", help="Print once and exit")
+
+    p_att = sub.add_parser("attach", parents=[common], help="Attach directly to a thread's live tmux session")
+    p_att.add_argument("id", help="Thread ID, source:id, prefix, or tmux session name")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    args = build_parser().parse_args(argv)
+    if args.subcmd == "list":
+        return cmd_list(args)
+    if args.subcmd == "show":
+        return cmd_show(args)
+    if args.subcmd == "tail":
+        return cmd_tail(args)
+    if args.subcmd == "attach":
+        return cmd_attach(args)
+    return cmd_tui(args)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except BrokenPipeError:
+        raise SystemExit(0)

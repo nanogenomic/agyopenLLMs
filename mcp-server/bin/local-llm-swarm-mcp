@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Contributors. Licensed under the Apache-2.0 License.
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MCP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PY_BIN="${SWARM_PYTHON_BIN:-python3}"
+if [[ -x "${MCP_DIR}/.venv/bin/python" ]]; then
+  PY_BIN="${MCP_DIR}/.venv/bin/python"
+fi
+export PYTHONUNBUFFERED=1
+exec "${PY_BIN}" -u "${MCP_DIR}/server.py" "$@"

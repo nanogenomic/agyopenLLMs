@@ -1,0 +1,15 @@
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+*.npz
+*.safetensors
+*.db
+*.db-shm
+*.db-wal
+*.jsonl
+*.log
+*.bak*
+.env*
+.DS_Store
+tmp_verify/
