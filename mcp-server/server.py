@@ -17,7 +17,7 @@ Oh-My-Pi-style Async Local Subagent Manager (7 new tools, flock-atomic jobs.json
   7. local_subagent_status  (live PID reconciliation, elapsed_s, SHA-16, last 3 lines)
   8. local_subagent_wait    (async wait up to timeout_s across job_ids or batch_id)
   9. local_subagent_result  (full structured answer, log tail, session_path, disk SHA-16)
- 10. local_subagent_send    (follow-up turn reusing persisted session / SGLang KV prefix cache)
+ 10. local_subagent_send    (follow-up turn reusing persisted session / Zeta KV prefix cache)
  11. local_subagent_cancel  (SIGTERM -> SIGKILL process group teardown, status='cancelled')
 
 App-only Interactive AGY-Clone Workspace Tools (`visibility: ["app"]`):
@@ -59,7 +59,22 @@ if str(LIB_DIR) not in sys.path:
 from mcp import types
 from mcp.server.mcpserver import MCPServer
 
-from engines import format_models_text, probe_all_engines, resolve_target_model
+from engines import _VISION_OR_LONG_CTX_RE, format_models_text, probe_all_engines, resolve_effort_for_alias, resolve_target_model
+from fleet_scheduler import compute_fleet_concurrency_budget
+from orchestrator_engine import (
+    DEFAULT_MAX_CHILDREN,
+    DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_WAVES,
+    build_job_tree,
+    build_orchestrator_protocol_block,
+    build_pending_children_followup_prompt,
+    check_child_budget,
+    collect_subtree_job_ids,
+    compute_in_flight_reservations,
+    detect_raw_tool_call_leak,
+    format_job_tree_markdown,
+    resolve_execution_mode,
+)
 from gestalt import (
     build_agent_gestalt_packet,
     get_gestalt_snapshot,
@@ -81,12 +96,15 @@ from handoff_backends import (
 )
 from router import get_router, route_prompt
 from worker_exec import (
+    PiEventTracker,
     _clean_assistant_text,
     _collect_file_sha16s,
     _extract_pi_assistant_text,
     _git_status_snapshot,
     _sanitized_worker_env,
     _sha16_file,
+    classify_timeout_reason,
+    format_partial_progress_summary,
     redact_secrets,
     run_local_agent,
     run_local_fanout,
@@ -97,21 +115,21 @@ APP_MIME = "text/html;profile=mcp-app"
 ROOT_UI_HTML_PATH = LIB_DIR / "dashboard.html"
 FALLBACK_UI_HTML_PATH = LIB_DIR / "ui" / "dist" / "dashboard.html"
 
-STATE_DIR = (Path.home() / ".local/state/local-llm-swarm-mcp")
+STATE_DIR = Path(str(Path.home() / ".local" / "state" / "local-llm-swarm-mcp"))
 JOBS_PATH = STATE_DIR / "jobs.json"
 JOBS_LOCK_PATH = STATE_DIR / ".jobs.lock"
 LOGS_DIR = STATE_DIR / "logs"
 SESSIONS_DIR = STATE_DIR / "sessions"
 SPECS_DIR = STATE_DIR / "specs"
-COMPLETIONS_LOG_PATH = (Path.home() / ".local/state/local-llm-swarm/completions.jsonl")
-COMPLETIONS_LOCK_PATH = (Path.home() / ".local/state/local-llm-swarm/.completions.lock")
-AGY_INBOX_PATH = (Path.home() / ".local/state/agy-app-handoff/INBOX.md")
+COMPLETIONS_LOG_PATH = Path(str(Path.home() / ".local" / "state" / "local-llm-swarm" / "completions.jsonl"))
+COMPLETIONS_LOCK_PATH = Path(str(Path.home() / ".local" / "state" / "local-llm-swarm" / ".completions.lock"))
+AGY_INBOX_PATH = Path(str(Path.home() / ".local" / "state" / "agy-app-handoff" / "INBOX.md"))
 
-PI_LOCAL_BIN = (Path.home() / ".local/bin/pi-local")
-OMP_BIN = (Path.home() / ".local/bin/omp")
+PI_LOCAL_BIN = Path(str(Path.home() / ".local" / "bin" / "pi-local"))
+OMP_BIN = Path(str(Path.home() / ".local" / "bin" / "omp"))
 
-MAX_ASYNC_FANOUT_TASKS = 32
-MAX_ASYNC_FANOUT_CONCURRENCY = 24
+MAX_ASYNC_FANOUT_TASKS = 64
+MAX_ASYNC_FANOUT_CONCURRENCY = 48
 MAX_JOBS_RETAINED = 500
 LOCAL_SWARM_UI_BASE = os.environ.get("LOCAL_SWARM_UI_URL", "http://127.0.0.1:8791").rstrip("/")
 TERMINAL_STATUSES = {"done", "done_empty", "turn_cap", "timeout", "cancelled", "error"}
@@ -124,6 +142,10 @@ _TOPOLOGY_ALIASES = {
     "qwen4_primary": "qwen4_primary",
     "cooperative": "cooperative_dual",
     "cooperative_dual": "cooperative_dual",
+    "multi-card": "multi_card_spread",
+    "multi_card": "multi_card_spread",
+    "spread": "multi_card_spread",
+    "multi_card_spread": "multi_card_spread",
     "hybrid-external": "hybrid_external",
     "hybrid_external": "hybrid_external",
 }
@@ -136,42 +158,56 @@ ROLE_PRESETS: Dict[str, Dict[str, Any]] = {
     "explorer": {
         "read_only": True,
         "tier_pref": "worker",
-        "default_effort": "high",
+        "default_effort": "low",
+        "default_timeout_s": 180,
+        "default_max_turns": 10,
+        "gestalt_max_tokens": 650,
         "pi_tools": "read,grep,find,ls",
         "omp_tools": "read,grep,glob",
         "prompt_prefix": (
-            "Role: explorer. Strictly read-only (no write/edit tools). Inspect files, search code/logs, "
-            "and return your complete report directly in your Markdown response — never loop calling read when ready to answer."
+            "Role: explorer (fast-scout, strictly read-only, no write/edit tools). "
+            "Fast-scout discipline: stay within <= 8 tool calls. Inspect directory structure with `ls` or targeted `rg --files --max-depth 3` first; "
+            "NEVER run unbounded `find` over `/workspace` or `~` root trees. Read only needed line ranges (`offset`/`limit`). "
+            "Return your concise Markdown report directly as soon as key paths/facts are confirmed — never loop calling read/find."
         ),
     },
     "verifier": {
         "read_only": True,
         "tier_pref": "judge",
         "default_effort": "high",
+        "default_timeout_s": 360,
+        "default_max_turns": 20,
+        "gestalt_max_tokens": 1100,
         "pi_tools": "read,grep,find,ls",
         "omp_tools": "read,grep,glob",
         "prompt_prefix": (
-            "Role: verifier. Strictly read-only (no write/edit tools). Independently verify claims, outputs, "
-            "file states, and checks, and return your complete PASS/FAIL report directly in your Markdown response — "
-            "never loop calling read when ready to answer."
+            "Role: verifier (strictly read-only, no write/edit tools). Independently verify claims, outputs, "
+            "file states, and checks with targeted reads/greps (never unbounded root `find`), "
+            "and return your complete PASS/FAIL report directly in your Markdown response — never loop calling read when ready to answer."
         ),
     },
     "auditor": {
         "read_only": True,
         "tier_pref": "judge",
         "default_effort": "high",
+        "default_timeout_s": 360,
+        "default_max_turns": 20,
+        "gestalt_max_tokens": 1100,
         "pi_tools": "read,grep,find,ls",
         "omp_tools": "read,grep,glob",
         "prompt_prefix": (
-            "Role: auditor. Strictly read-only (no write/edit tools). Perform a rigorous audit of correctness, "
-            "invariants, security, and edge cases, and return your complete report directly in your Markdown response — "
-            "never loop calling read when ready to answer."
+            "Role: auditor (strictly read-only, no write/edit tools). Perform a rigorous audit of correctness, "
+            "invariants, security, and edge cases using targeted reads/greps (never unbounded root `find`), "
+            "and return your complete report directly in your Markdown response — never loop calling read when ready to answer."
         ),
     },
     "implementer": {
         "read_only": False,
         "tier_pref": "worker",
         "default_effort": "high",
+        "default_timeout_s": 600,
+        "default_max_turns": 36,
+        "gestalt_max_tokens": 2200,
         "pi_tools": "read,bash,edit,write,grep,find,ls",
         "omp_tools": "read,bash,edit,write,grep,glob",
         "prompt_prefix": (
@@ -182,18 +218,25 @@ ROLE_PRESETS: Dict[str, Dict[str, Any]] = {
     "researcher": {
         "read_only": True,
         "tier_pref": "worker",
-        "default_effort": "high",
+        "default_effort": "low",
+        "default_timeout_s": 240,
+        "default_max_turns": 16,
+        "gestalt_max_tokens": 1100,
         "pi_tools": "read,grep,find,ls",
         "omp_tools": "read,grep,glob",
         "prompt_prefix": (
-            "Role: researcher. Strictly read-only (no write/edit tools). Gather facts from local files, logs, or documentation "
-            "and return your complete report directly in your Markdown response — never loop calling read when ready to answer."
+            "Role: researcher (strictly read-only, no write/edit tools). Gather facts from targeted local files, logs, or docs "
+            "(never unbounded root `find`), synthesize concisely, and return your complete report directly in your Markdown response — "
+            "never loop calling read when ready to answer."
         ),
     },
     "coordinator": {
         "read_only": False,
         "tier_pref": "main",
         "default_effort": "high",
+        "default_timeout_s": 600,
+        "default_max_turns": 36,
+        "gestalt_max_tokens": 2200,
         "pi_tools": "read,bash,edit,write,grep,find,ls",
         "omp_tools": "read,bash,edit,write,grep,glob",
         "prompt_prefix": (
@@ -206,6 +249,9 @@ ROLE_PRESETS: Dict[str, Dict[str, Any]] = {
         "read_only": False,
         "tier_pref": "main",
         "default_effort": "high",
+        "default_timeout_s": 600,
+        "default_max_turns": 36,
+        "gestalt_max_tokens": 2200,
         "pi_tools": "read,bash,edit,write,grep,find,ls",
         "omp_tools": "read,bash,edit,write,grep,glob",
         "prompt_prefix": (
@@ -218,6 +264,9 @@ ROLE_PRESETS: Dict[str, Dict[str, Any]] = {
         "read_only": False,
         "tier_pref": "main",
         "default_effort": "high",
+        "default_timeout_s": 600,
+        "default_max_turns": 36,
+        "gestalt_max_tokens": 2200,
         "pi_tools": "read,bash,edit,write,grep,find,ls",
         "omp_tools": "read,bash,edit,write,grep,glob",
         "prompt_prefix": (
@@ -229,11 +278,14 @@ ROLE_PRESETS: Dict[str, Dict[str, Any]] = {
         "read_only": True,
         "tier_pref": "judge",
         "default_effort": "high",
+        "default_timeout_s": 300,
+        "default_max_turns": 16,
+        "gestalt_max_tokens": 1100,
         "pi_tools": "read,grep,find,ls",
         "omp_tools": "read,grep,glob",
         "prompt_prefix": (
-            "Role: reviewer. Strictly read-only (no write/edit tools). Review diffs, code, or proposals for bugs, "
-            "regressions, and edge cases, and return your complete report directly in your Markdown response — "
+            "Role: reviewer (strictly read-only, no write/edit tools). Review diffs, code, or proposals for bugs, "
+            "regressions, and edge cases using targeted reads, and return your complete report directly in your Markdown response — "
             "never loop calling read when ready to answer."
         ),
     },
@@ -264,7 +316,7 @@ APP_ONLY_META: Dict[str, Any] = {
 mcp = MCPServer(
     name="local-llm-swarm",
     instructions=(
-        "Local LLM Swarm MCP Server (Local SGLang GPUs + Router, $0 cloud quota). "
+        "Local LLM Swarm MCP Server (Multi-Card Local GPU Fleet (N-GPU), $0 cloud quota). "
         "Use `local_models` for live engine telemetry & dashboard, `local_cascade_route` for ~150 us "
         "E-Means 64 3-tier prompt classification, `local_agent_run` / `local_agent_fanout` for synchronous "
         "local execution, and `local_subagent_spawn` / `local_subagent_fanout` / `local_subagent_status` / "
@@ -414,8 +466,13 @@ def _resolve_subagent_route(
     snapshot: Optional[Dict[str, Any]] = None,
     topology: str = "",
     custom_api: Optional[Dict[str, Any]] = None,
+    *,
+    mode: str = "single",
+    files: Optional[List[str]] = None,
+    reserved_by_card: Optional[Dict[str, int]] = None,
+    exclude_card_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Resolve role-preset model + effort + backend target with topology-aware load balancing."""
+    """Resolve role-preset model + effort + backend target with live multi-card load balancing."""
     preset = ROLE_PRESETS[role]
     topo_id = _normalize_topology(topology)
     req_model = (model or "auto").strip()
@@ -429,6 +486,7 @@ def _resolve_subagent_route(
         eff = req_effort if req_effort in VALID_EFFORTS else preset["default_effort"]
         return {
             "requested": req_model or "auto",
+            "card_id": f"custom-api:{ca_model}",
             "resolved_alias": f"custom-api:{ca_model}",
             "pi_provider": f"custom-{ca_proto}",
             "pi_model_arg": ca_model,
@@ -446,6 +504,7 @@ def _resolve_subagent_route(
         eff = req_effort if req_effort in VALID_EFFORTS else preset["default_effort"]
         return {
             "requested": req_model or "auto",
+            "card_id": f"external:{backend}",
             "resolved_alias": explicit or backend,
             "pi_provider": backend,
             "pi_model_arg": explicit or default_id,
@@ -458,41 +517,37 @@ def _resolve_subagent_route(
         }
 
     snap = snapshot or _cached_probe(timeout=0.35)
-    # Topology-aware target selection when model=="auto":
-    # - `cooperative_dual`: coordinator/orchestrator default to qwen4 (high) OR flash-next (medium when >512K/vision),
-    #   workers route Qwen4-first (32 slots) / Flash-Next (2M/vision).
-    # - `qwen4_primary`: Qwen4-first (32 slots, high), overflowing to Flash-Next when needed.
-    # - `hybrid_external`: Qwen4-first for local turns when external CLI not explicitly chosen.
-    if low_model in ("", "auto"):
-        resolved = resolve_target_model("auto", task, snap)
-    else:
-        resolved = resolve_target_model(req_model, task, snap)
-    resolved["topology"] = topo_id
+    # Multi-card, topology-aware, reservation-balanced routing across all healthy N GPU cards:
+    # - `qwen4_primary`: Qwen4 / high-slot cards first up to ~70% load, spilling cleanly to all healthy cards
+    # - `cooperative_dual`: long-ctx orchestrator card + parallel high-slot worker cards + cross-card verifiers
+    # - `multi_card_spread`: proportional free-slot + KV-pressure distribution across ALL healthy cards
+    # - `hybrid_external`: balanced local placement when external CLI not explicitly chosen
+    if reserved_by_card is None:
+        try:
+            reserved_by_card = compute_in_flight_reservations((_read_jobs_unlocked() or {}).get("jobs") or {})
+        except Exception:
+            reserved_by_card = {}
 
-    # Effort resolution respecting per-engine strict effort constraints:
+    resolved = resolve_target_model(
+        "auto" if low_model in ("", "auto") else req_model,
+        task,
+        snap,
+        role=role,
+        mode=mode,
+        topology=topo_id,
+        files=files,
+        reserved_by_card=reserved_by_card,
+        exclude_card_ids=exclude_card_ids,
+    )
+    resolved["topology"] = topo_id
+    resolved["mode"] = mode
+
+    # Effort resolution respecting per-engine strict effort constraints & role discipline:
     # - Qwen4 (:8014): accepts {off, low, high, xhigh} (rejects medium!)
     # - Flash-Next (:8012): accepts {off, low, medium, xhigh} (rejects high!)
+    # - explorer/researcher default to fast-scout `low`; orchestrator/verifier/implementer default to `high` (`medium` on flash-next)
     alias = str(resolved.get("resolved_alias") or "")
-    if req_effort in ("", "auto"):
-        if alias == "lfm3":
-            eff = "off"
-        elif alias in ("qwen4", "qwen4-qwengine"):
-            eff = "high"
-        elif alias == "flash-next":
-            eff = "medium"
-        elif preset["tier_pref"] in ("judge", "main"):
-            eff = "high"
-        else:
-            eff = preset["default_effort"]
-    elif req_effort in VALID_EFFORTS:
-        eff = req_effort
-    else:
-        eff = preset["default_effort"]
-
-    if alias in ("qwen4", "qwen4-qwengine") and eff == "medium":
-        eff = "high"
-    elif alias == "flash-next" and eff == "high":
-        eff = "medium"
+    eff = resolve_effort_for_alias(alias, role=role, requested_effort=req_effort)
 
     # Map model selector for omp (`provider/model_id`) against omp's registered models
     omp_selector = f"{resolved['pi_provider']}/{resolved['model_id']}"
@@ -501,10 +556,9 @@ def _resolve_subagent_route(
         if omp_models is not None:
             selectors = {str(m.get("selector") or "") for m in omp_models}
             if omp_selector not in selectors:
-                # Fallback to gpu2/qwen38-flash-next or lfm3/LFM3-1.7B if registered in omp
-                if "gpu2/qwen38-flash-next" in selectors and resolved.get("resolved_alias") != "lfm3":
+                if "zeta-gpu2/qwen38-flash-next" in selectors and resolved.get("resolved_alias") != "lfm3":
                     resolved["omp_failover_from"] = omp_selector
-                    omp_selector = "gpu2/qwen38-flash-next"
+                    omp_selector = "zeta-gpu2/qwen38-flash-next"
                 elif "lfm3/LFM3-1.7B" in selectors and resolved.get("resolved_alias") == "lfm3":
                     omp_selector = "lfm3/LFM3-1.7B"
                 elif "router/qwen38-flash-next" in selectors:
@@ -747,90 +801,11 @@ def _kill_pid_or_pgid(pid: Optional[int], pgid: Optional[int], grace_s: float = 
 
 
 def _parse_jsonl_events(raw_text: str) -> Dict[str, Any]:
-    """Parse pi / omp `--mode json` JSONL stdout into answer, turns, tool_calls, usage, stop_reason."""
-    turns = 0
-    tool_calls: List[str] = []
-    final_answer = ""
-    usage: Dict[str, Any] = {}
-    stop_reason = ""
-    upstream_error = ""
-    raw_non_json: List[str] = []
-
-    for raw_line in raw_text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if not line.startswith("{"):
-            if len(raw_non_json) < 100:
-                raw_non_json.append(line)
-            continue
-        try:
-            ev = json.loads(line)
-        except Exception:
-            continue
-        etype = ev.get("type")
-        if etype == "turn_end":
-            turns += 1
-        elif etype == "tool_execution_start":
-            tname = ev.get("toolName") or ev.get("name")
-            if tname:
-                tool_calls.append(str(tname))
-        elif etype == "message_end":
-            msg = ev.get("message") or {}
-            if msg.get("role") == "assistant":
-                txt = _extract_pi_assistant_text(msg)
-                if txt.strip():
-                    final_answer = txt
-                if isinstance(msg.get("usage"), dict):
-                    usage = msg["usage"]
-                if msg.get("stopReason"):
-                    stop_reason = str(msg["stopReason"])
-                if msg.get("errorMessage"):
-                    upstream_error = str(msg["errorMessage"])
-                content = msg.get("content")
-                if isinstance(content, list):
-                    for blk in content:
-                        if isinstance(blk, dict) and blk.get("type") in ("toolCall", "tool_use") and blk.get("name"):
-                            tool_calls.append(str(blk["name"]))
-        elif etype == "agent_end":
-            msgs = ev.get("messages") or []
-            for msg in reversed(msgs):
-                if isinstance(msg, dict) and msg.get("role") == "assistant":
-                    txt = _extract_pi_assistant_text(msg)
-                    if txt.strip():
-                        final_answer = txt
-                    if isinstance(msg.get("usage"), dict):
-                        usage = msg["usage"]
-                    if msg.get("stopReason"):
-                        stop_reason = str(msg["stopReason"])
-                    if msg.get("errorMessage"):
-                        upstream_error = str(msg["errorMessage"])
-                    break
-
-    cleaned = _clean_assistant_text(final_answer)
-    if not cleaned and raw_non_json:
-        cleaned = _clean_assistant_text("\n".join(raw_non_json))
-
-    # Deduplicate while preserving order
-    seen_tc: set[str] = set()
-    uniq_tc: List[str] = []
-    for tc in tool_calls:
-        if tc not in seen_tc:
-            seen_tc.add(tc)
-            uniq_tc.append(tc)
-
-    return {
-        "answer": cleaned[:32_000],
-        "turns": turns or (1 if cleaned else 0),
-        "tool_calls": uniq_tc[:50],
-        "usage": {
-            k: usage.get(k)
-            for k in ("input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens")
-            if k in usage
-        },
-        "stop_reason": stop_reason,
-        "upstream_error": upstream_error,
-    }
+    """Parse pi / omp `--mode json` JSONL stdout into answer, turns, tool_calls, usage, stop_reason, partial_progress."""
+    tracker = PiEventTracker()
+    for raw_line in (raw_text or "").splitlines():
+        tracker.feed_line(raw_line)
+    return tracker.finalize(answer_limit=32_000)
 
 
 def _find_omp_session_file(omp_sess_dir: Path, session_uuid: str) -> Optional[Path]:
@@ -856,6 +831,22 @@ def _append_completion_receipt(spec: Dict[str, Any], result_meta: Dict[str, Any]
         COMPLETIONS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         AGY_INBOX_PATH.parent.mkdir(parents=True, exist_ok=True)
         ans_clean = (result_meta.get("answer") or "").replace("\n", " ").strip()
+        status_s = str(result_meta.get("status") or "error")
+        err_s = redact_secrets(str(result_meta.get("error") or "").strip())
+        to_reason = redact_secrets(str(result_meta.get("timeout_reason") or "").strip())
+        partial_prog = result_meta.get("partial_progress")
+        if status_s in ("error", "timeout", "done_empty", "cancelled", "turn_cap") and not err_s:
+            err_s = to_reason or f"status={status_s} (rc={result_meta.get('exit_code')})"
+        if status_s == "timeout" and not to_reason:
+            to_reason = err_s
+        preview_s = ans_clean
+        if not preview_s and isinstance(partial_prog, dict):
+            pp_sum = format_partial_progress_summary(partial_prog)
+            if pp_sum:
+                preview_s = f"[partial] {pp_sum}"
+        if not preview_s and err_s:
+            preview_s = f"[{status_s}] {err_s}"
+
         rec = {
             "ts_utc": result_meta.get("finished_at") or _utc_now(),
             "job_id": result_meta.get("job_id"),
@@ -863,17 +854,23 @@ def _append_completion_receipt(spec: Dict[str, Any], result_meta: Dict[str, Any]
             "parent_lane": spec.get("agy_lane") or spec.get("parent_conv_id"),
             "role": spec.get("role"),
             "backend": spec.get("backend"),
-            "model": (spec.get("routing") or {}).get("resolved_alias"),
-            "model_id": (spec.get("routing") or {}).get("model_id"),
-            "effort": spec.get("effort"),
-            "status": result_meta.get("status"),
+            "model": result_meta.get("effective_model_alias") or (spec.get("routing") or {}).get("resolved_alias"),
+            "model_id": result_meta.get("effective_model_id") or (spec.get("routing") or {}).get("model_id"),
+            "effort": result_meta.get("effective_effort") or spec.get("effort"),
+            "status": status_s,
             "exit_code": result_meta.get("exit_code"),
+            "stop_reason": result_meta.get("stop_reason"),
+            "turns": result_meta.get("turns"),
+            "tool_calls_count": len(result_meta.get("tool_calls") or []),
             "done_check_passed": result_meta.get("done_check_passed"),
             "continuations": result_meta.get("continuations", 0),
             "elapsed_s": result_meta.get("elapsed_s"),
             "output_sha16": result_meta.get("output_sha16"),
             "file_sha16s": result_meta.get("file_sha16s") or {},
-            "answer_preview": ans_clean[:280],
+            "error": err_s or None,
+            "timeout_reason": to_reason or None,
+            "partial_progress": partial_prog if status_s != "done" else None,
+            "answer_preview": preview_s[:280],
         }
         with COMPLETIONS_LOCK_PATH.open("a+", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
@@ -887,7 +884,7 @@ def _append_completion_receipt(spec: Dict[str, Any], result_meta: Dict[str, Any]
                     f"- [{rec['ts_utc']}] `{rec['job_id']}` (`{rec['role']}` / `{rec['model']}` "
                     f"parent=`{rec['parent_lane'] or '-'}`) -> **{rec['status']}** "
                     f"({rec['elapsed_s']}s{dc_tag}, sha16=`{rec['output_sha16'] or '-'}`): "
-                    f"{ans_clean[:140]}\n"
+                    f"{preview_s[:140]}\n"
                 )
                 with AGY_INBOX_PATH.open("a", encoding="utf-8") as inf:
                     inf.write(inbox_line)
@@ -903,7 +900,8 @@ def _stream_subprocess_to_log(
     env: Dict[str, str],
     log_path: Path,
     turn_timeout_s: int,
-) -> Tuple[int, str, str, bool]:
+    max_turns: int = 0,
+) -> Tuple[int, str, str, bool, bool]:
     """Run subprocess while streaming stdout lines to log_path in real time (no communicate() buffering)."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
@@ -913,15 +911,19 @@ def _stream_subprocess_to_log(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        start_new_session=False,
+        start_new_session=True,
     )
     out_chunks: List[str] = []
     err_chunks: List[str] = []
     log_lock = threading.Lock()
+    turn_capped = False
 
     def _drain_stdout() -> None:
+        nonlocal turn_capped
         if proc.stdout is None:
             return
+        turn_count = 0
+        last_stop_reason = ""
         with log_path.open("a", encoding="utf-8") as lf:
             while True:
                 raw_ln = proc.stdout.readline()
@@ -934,6 +936,24 @@ def _stream_subprocess_to_log(
                     if not dec.endswith("\n"):
                         lf.write("\n")
                     lf.flush()
+                if max_turns > 0 and dec.lstrip().startswith("{"):
+                    if '"message_end"' in dec or '"turn_end"' in dec:
+                        try:
+                            ev = json.loads(dec)
+                        except Exception:
+                            ev = None
+                        if isinstance(ev, dict):
+                            et = ev.get("type")
+                            if et == "message_end":
+                                msg = ev.get("message") or {}
+                                if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("stopReason"):
+                                    last_stop_reason = str(msg["stopReason"])
+                            elif et == "turn_end":
+                                turn_count += 1
+                                if turn_count >= max_turns and last_stop_reason == "toolUse":
+                                    turn_capped = True
+                                    _kill_pid_or_pgid(proc.pid, proc.pid, grace_s=1.0)
+                                    break
 
     def _drain_stderr() -> None:
         if proc.stderr is None:
@@ -953,13 +973,14 @@ def _stream_subprocess_to_log(
     try:
         exit_code = int(proc.wait(timeout=turn_timeout_s))
     except subprocess.TimeoutExpired:
-        timed_out = True
+        if not turn_capped:
+            timed_out = True
         _kill_pid_or_pgid(proc.pid, proc.pid)
         try:
             proc.wait(timeout=2.0)
         except Exception:
             pass
-        exit_code = 124
+        exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else -15)
 
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
@@ -969,7 +990,87 @@ def _stream_subprocess_to_log(
         with log_path.open("a", encoding="utf-8") as lf:
             lf.write("\n[stderr]\n" + err_s + ("\n" if not err_s.endswith("\n") else ""))
             lf.flush()
-    return exit_code, out_s, err_s, timed_out
+    return exit_code, out_s, err_s, timed_out, turn_capped
+
+
+def _finalize_cli_backend_turn(
+    *,
+    backend_name: str,
+    exit_code: int,
+    out_s: str,
+    err_s: str,
+    timed_out: bool,
+    turn_capped: bool,
+    turn_timeout_s: int,
+    cancel_marker: Path,
+) -> Dict[str, Any]:
+    """Shared JSONL parser, partial-progress extractor, and non-empty error builder for pi/omp turns."""
+    parsed = _parse_jsonl_events(out_s)
+    answer = parsed["answer"]
+    turns = parsed["turns"]
+    tool_calls = parsed["tool_calls"]
+    usage = parsed["usage"]
+    stop_reason = parsed["stop_reason"]
+    upstream_error = (parsed["upstream_error"] or "").strip()
+    partial_progress = parsed.get("partial_progress")
+    err_tail = redact_secrets(err_s[-800:].strip()) if err_s else ""
+    tool_err = str((partial_progress or {}).get("last_tool_error") or "").strip()
+
+    status = "error"
+    err_msg: Optional[str] = None
+    timeout_reason: Optional[str] = None
+
+    if cancel_marker.is_file():
+        status = "cancelled"
+        err_msg = "cancelled by user"
+    elif timed_out:
+        status = "timeout"
+        timeout_reason = classify_timeout_reason(turn_timeout_s, partial_progress)
+        err_msg = timeout_reason
+    elif turn_capped:
+        if answer and stop_reason != "toolUse":
+            status = "done"
+        else:
+            status = "turn_cap"
+            err_msg = (
+                f"turn_cap: reached max_turns after {turns} turns, "
+                f"{parsed.get('tool_calls_total', len(tool_calls))} tool calls"
+            )
+    elif upstream_error or stop_reason == "error":
+        status = "error"
+        err_msg = redact_secrets(
+            upstream_error
+            or err_tail
+            or tool_err
+            or f"{backend_name} failed (rc={exit_code}, stop_reason={stop_reason or 'error'})"
+        )
+    elif exit_code == 0 and answer:
+        status = "done"
+    elif exit_code == 0:
+        status = "done_empty"
+        err_msg = f"{backend_name} returned empty answer (turns={turns}, stop_reason={stop_reason or 'unknown'})"
+    else:
+        status = "error"
+        err_msg = redact_secrets(
+            err_tail
+            or upstream_error
+            or tool_err
+            or f"{backend_name} exited rc={exit_code} (stop_reason={stop_reason or 'unknown'})"
+        )
+
+    return {
+        "status": status,
+        "exit_code": exit_code,
+        "answer": answer,
+        "turns": turns,
+        "tool_calls": tool_calls,
+        "usage": usage,
+        "stop_reason": stop_reason,
+        "err_msg": err_msg,
+        "timeout_reason": timeout_reason,
+        "partial_progress": partial_progress if status != "done" else None,
+        "turn_capped": turn_capped,
+    }
 
 
 def _execute_single_backend_turn(
@@ -986,10 +1087,37 @@ def _execute_single_backend_turn(
 ) -> Dict[str, Any]:
     job_id = str(spec["job_id"])
     role = str(spec["role"])
+    mode = str(spec.get("mode") or "single")
+    depth = int(spec.get("depth") or 0)
+    max_depth = int(spec.get("max_depth") if spec.get("max_depth") is not None else DEFAULT_MAX_DEPTH)
+    max_children = int(spec.get("max_children") or DEFAULT_MAX_CHILDREN)
     backend = str(spec["backend"])
     read_only = bool(spec["read_only"])
     effort = str(spec["effort"])
     routing = dict(spec["routing"])
+    preset = ROLE_PRESETS[role]
+    no_tools = bool(spec.get("no_tools"))
+    max_turns = 1 if no_tools else max(1, int(spec.get("max_turns") or preset.get("default_max_turns") or 36))
+
+    # Propagate execution mode & recursion bounds cleanly into child process env
+    env = dict(env)
+    env["PI_SWARM_MODE"] = mode
+    env["PI_SWARM_DEPTH"] = str(depth)
+    env["PI_SWARM_MAX_DEPTH"] = str(max_depth)
+    env["PI_SWARM_PARENT_JOB_ID"] = job_id
+    env["PI_SWARM_MAX_CHILDREN"] = str(max_children)
+    env["PI_SWARM_TOPOLOGY"] = str(spec.get("topology") or "qwen4_primary")
+    if spec.get("agy_lane"):
+        env["PI_SWARM_PARENT_LANE"] = str(spec["agy_lane"])
+    env["LOCAL_SUBAGENT_CTL_BIN"] = str(Path.home() / ".local" / "bin" / "local-subagent-ctl")
+    if mode == "orchestrate":
+        env["PI_SGLANG_PRIORITY"] = "75"
+        env["PI_SGLANG_ROLE"] = "orchestrator"
+        # Allow local-swarm.ts to register recursive multi-card orchestration tools!
+        env.pop("PI_SWARM_WORKER", None)
+    else:
+        env["PI_SGLANG_PRIORITY"] = "50"
+        env["PI_SGLANG_ROLE"] = "worker"
 
     status = "error"
     exit_code = -1
@@ -999,6 +1127,9 @@ def _execute_single_backend_turn(
     usage: Dict[str, Any] = {}
     stop_reason = ""
     err_msg: Optional[str] = None
+    timeout_reason: Optional[str] = None
+    partial_progress: Optional[Dict[str, Any]] = None
+    turn_capped = False
     resolved_session_path = session_path
     next_omp_resume = omp_resume_override
 
@@ -1010,10 +1141,9 @@ def _execute_single_backend_turn(
         if not PI_LOCAL_BIN.is_file() or not os.access(PI_LOCAL_BIN, os.X_OK):
             err_msg = f"pi-local executable not found at {PI_LOCAL_BIN}"
         else:
-            preset = ROLE_PRESETS[role]
             cmd = [
                 str(PI_LOCAL_BIN),
-                "--worker",
+                *(["--priority", "75"] if mode == "orchestrate" else ["--worker"]),
                 "--model",
                 str(routing["pi_model_arg"]),
                 "--effort",
@@ -1028,7 +1158,9 @@ def _execute_single_backend_turn(
                 "--mode",
                 "json",
             ]
-            if read_only and preset.get("pi_tools"):
+            if no_tools:
+                cmd.append("--no-tools")
+            elif read_only and preset.get("pi_tools"):
                 cmd.extend(["--tools", str(preset["pi_tools"])])
             for ext_name in ("local-swarm.ts", "sglang-native.ts"):
                 ext_path = Path.home() / ".pi" / "agent" / "extensions" / ext_name
@@ -1040,36 +1172,29 @@ def _execute_single_backend_turn(
             cmd.extend(["--", prompt_text])
 
             try:
-                exit_code, out_s, err_s, timed_out = _stream_subprocess_to_log(
-                    cmd, work_dir, env, log_path, turn_timeout_s
+                exit_code, out_s, err_s, timed_out, turn_capped = _stream_subprocess_to_log(
+                    cmd, work_dir, env, log_path, turn_timeout_s, max_turns=max_turns
                 )
-                if timed_out:
-                    status = "timeout"
-                    err_msg = f"pi exceeded timeout_s={turn_timeout_s}"
-
-                parsed = _parse_jsonl_events(out_s)
-                answer = parsed["answer"]
-                turns = parsed["turns"]
-                tool_calls = parsed["tool_calls"]
-                usage = parsed["usage"]
-                stop_reason = parsed["stop_reason"]
-                upstream_error = parsed["upstream_error"]
-
-                if cancel_marker.is_file():
-                    status = "cancelled"
-                    err_msg = "cancelled by user"
-                elif status != "timeout":
-                    if upstream_error or stop_reason == "error":
-                        status = "error"
-                        err_msg = redact_secrets(upstream_error or err_s[-800:] or f"pi rc={exit_code}")
-                    elif exit_code == 0 and answer:
-                        status = "done"
-                    elif exit_code == 0:
-                        status = "done_empty"
-                        err_msg = "pi returned empty answer"
-                    else:
-                        status = "error"
-                        err_msg = redact_secrets(err_s[-800:] or f"pi exited rc={exit_code}")
+                fin = _finalize_cli_backend_turn(
+                    backend_name="pi",
+                    exit_code=exit_code,
+                    out_s=out_s,
+                    err_s=err_s,
+                    timed_out=timed_out,
+                    turn_capped=turn_capped,
+                    turn_timeout_s=turn_timeout_s,
+                    cancel_marker=cancel_marker,
+                )
+                status = fin["status"]
+                answer = fin["answer"]
+                turns = fin["turns"]
+                tool_calls = fin["tool_calls"]
+                usage = fin["usage"]
+                stop_reason = fin["stop_reason"]
+                err_msg = fin["err_msg"]
+                timeout_reason = fin["timeout_reason"]
+                partial_progress = fin["partial_progress"]
+                turn_capped = fin["turn_capped"]
             except Exception as exc:
                 err_msg = f"pi spawn error: {type(exc).__name__}: {exc}"
                 status = "error"
@@ -1078,12 +1203,13 @@ def _execute_single_backend_turn(
         if not OMP_BIN.is_file() or not os.access(OMP_BIN, os.X_OK):
             err_msg = f"omp executable not found at {OMP_BIN}"
         else:
-            preset = ROLE_PRESETS[role]
             omp_sess_dir = Path(str(spec["omp_session_dir"]))
             omp_sess_dir.mkdir(parents=True, exist_ok=True)
             omp_sess_uuid = str(spec["omp_session_uuid"])
             resume_file = next_omp_resume or spec.get("omp_resume_file")
-            omp_tools = str(preset.get("omp_tools") or ("read,grep,glob" if read_only else "read,edit,write,bash,grep,glob"))
+            omp_tools = "" if no_tools else str(
+                preset.get("omp_tools") or ("read,grep,glob" if read_only else "read,edit,write,bash,grep,glob")
+            )
 
             cmd = [
                 str(OMP_BIN),
@@ -1120,41 +1246,34 @@ def _execute_single_backend_turn(
             ])
 
             try:
-                exit_code, out_s, err_s, timed_out = _stream_subprocess_to_log(
-                    cmd, work_dir, env, log_path, turn_timeout_s
+                exit_code, out_s, err_s, timed_out, turn_capped = _stream_subprocess_to_log(
+                    cmd, work_dir, env, log_path, turn_timeout_s, max_turns=max_turns
                 )
-                if timed_out:
-                    status = "timeout"
-                    err_msg = f"omp exceeded timeout_s={turn_timeout_s}"
-
-                parsed = _parse_jsonl_events(out_s)
-                answer = parsed["answer"]
-                turns = parsed["turns"]
-                tool_calls = parsed["tool_calls"]
-                usage = parsed["usage"]
-                stop_reason = parsed["stop_reason"]
-                upstream_error = parsed["upstream_error"]
-
                 found_sf = _find_omp_session_file(omp_sess_dir, omp_sess_uuid)
                 if found_sf is not None:
                     resolved_session_path = str(found_sf)
                     next_omp_resume = str(found_sf)
 
-                if cancel_marker.is_file():
-                    status = "cancelled"
-                    err_msg = "cancelled by user"
-                elif status != "timeout":
-                    if upstream_error or stop_reason == "error":
-                        status = "error"
-                        err_msg = redact_secrets(upstream_error or err_s[-800:] or f"omp rc={exit_code}")
-                    elif exit_code == 0 and answer:
-                        status = "done"
-                    elif exit_code == 0:
-                        status = "done_empty"
-                        err_msg = "omp returned empty answer"
-                    else:
-                        status = "error"
-                        err_msg = redact_secrets(err_s[-800:] or f"omp exited rc={exit_code}")
+                fin = _finalize_cli_backend_turn(
+                    backend_name="omp",
+                    exit_code=exit_code,
+                    out_s=out_s,
+                    err_s=err_s,
+                    timed_out=timed_out,
+                    turn_capped=turn_capped,
+                    turn_timeout_s=turn_timeout_s,
+                    cancel_marker=cancel_marker,
+                )
+                status = fin["status"]
+                answer = fin["answer"]
+                turns = fin["turns"]
+                tool_calls = fin["tool_calls"]
+                usage = fin["usage"]
+                stop_reason = fin["stop_reason"]
+                err_msg = fin["err_msg"]
+                timeout_reason = fin["timeout_reason"]
+                partial_progress = fin["partial_progress"]
+                turn_capped = fin["turn_capped"]
             except Exception as exc:
                 err_msg = f"omp spawn error: {type(exc).__name__}: {exc}"
                 status = "error"
@@ -1179,10 +1298,10 @@ def _execute_single_backend_turn(
                 base_url=str(routing["base_url"]),
                 workspaces=[str(work_dir)],
                 capabilities=ga.CapabilitiesConfig(
-                    enable_subagents=False,
+                    enable_subagents=(mode == "orchestrate" and depth < max_depth),
                     disabled_tools=disabled_tools,
                 ),
-                budget_config=ga.types.BudgetConfig(max_model_calls=25),
+                budget_config=ga.types.BudgetConfig(max_model_calls=40 if mode == "orchestrate" else 25),
                 env={"OPENAI_API_KEY": "local-llm-swarm-no-key"},
             )
             async with ga.Agent(cfg) as ag:
@@ -1239,7 +1358,9 @@ def _execute_single_backend_turn(
         except asyncio.TimeoutError:
             status = "timeout"
             exit_code = 124
-            err_msg = f"agy-sdk exceeded timeout_s={turn_timeout_s}"
+            timeout_reason = f"wall_clock_timeout: agy-sdk exceeded timeout_s={turn_timeout_s}"
+            err_msg = timeout_reason
+            partial_progress = {"turns_completed": 0, "tool_calls_count": 0, "unique_tools": [], "active_tool": None, "last_tool": None}
         except Exception as exc:
             status = "error"
             exit_code = -1
@@ -1294,7 +1415,7 @@ def _execute_single_backend_turn(
                         model=str(ca.get("model") or routing.get("model_id") or ""),
                         protocol=str(ca.get("protocol") or "openai"),
                         api_key_env=str(ca.get("api_key_env") or ""),
-                        secret_cmd_name=str(ca.get("secret_cmd_name") or ""),
+                        orchee_secret_name=str(ca.get("orchee_secret_name") or ""),
                         extra_headers=ca.get("extra_headers") if isinstance(ca.get("extra_headers"), dict) else None,
                         timeout_s=turn_timeout_s,
                         log_path=log_path,
@@ -1348,6 +1469,9 @@ def _execute_single_backend_turn(
         "usage": usage,
         "stop_reason": stop_reason,
         "error": err_msg,
+        "timeout_reason": timeout_reason,
+        "partial_progress": partial_progress,
+        "turn_capped": turn_capped,
         "session_path": resolved_session_path,
         "next_omp_resume": next_omp_resume,
     }
@@ -1357,6 +1481,8 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     """Executed inside `--run-job <job_id>` with Hermes-grade autonomous continuation + done_check."""
     job_id = str(spec["job_id"])
     role = str(spec["role"])
+    mode = str(spec.get("mode") or "single")
+    max_waves = max(1, min(int(spec.get("max_waves") or DEFAULT_MAX_WAVES), 12))
     backend = str(spec["backend"])
     read_only = bool(spec["read_only"])
     work_dir = Path(str(spec["cwd"]))
@@ -1366,9 +1492,12 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     timeout_s = int(spec["timeout_s"])
     prompt = str(spec["prompt"])
     done_check = str(spec.get("done_check") or "").strip()
-    max_cont = max(0, min(int(spec.get("max_continuations", 2) or 0), 4))
+    default_mc = max(int(spec.get("max_continuations", 2) or 0), max_waves if mode == "orchestrate" else 0)
+    max_cont = max(0, min(default_mc, 8 if mode == "orchestrate" else 4))
     cancel_marker = SPECS_DIR / f"{job_id}.cancelled"
     t0 = time.perf_counter()
+    tool_leak_recovered = False
+    reported_child_ids: set[str] = set()
 
     git_before: Optional[Dict[str, str]] = None
     if not read_only:
@@ -1378,6 +1507,33 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     env["OMP_LOCAL_SUBAGENT_JOB_ID"] = job_id
     env["OMP_LOCAL_SUBAGENT_ROLE"] = role
 
+    # Enriched PATH for done_check subprocesses (prevents rc=127 on pytest/uv/python3 under non-login env)
+    done_check_env = dict(os.environ)
+    extra_bins = [
+        str(Path.home() / ".local" / "bin"),
+        str(Path.home() / "anaconda3" / "bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    cur_path_parts = [p for p in (done_check_env.get("PATH") or "").split(":") if p]
+    for b in reversed(extra_bins):
+        if Path(b).is_dir() and b not in cur_path_parts:
+            cur_path_parts.insert(0, b)
+    done_check_env["PATH"] = ":".join(cur_path_parts)
+
+    _TRANSIENT_UPSTREAM_RE = re.compile(
+        r"(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|Connection refused|Connection reset|"
+        r"fetch failed|Server disconnected|socket hang up|Premature close|"
+        r"Bad Gateway|Service Unavailable|Gateway Timeout|\b502\b|\b503\b|\b504\b|"
+        r"Cannot connect to host|connect ECONN|upstream.*unavailable)",
+        re.I,
+    )
+
+    active_spec: Dict[str, Any] = dict(spec)
+    active_spec["routing"] = dict(spec["routing"])
+    failover_used = False
+    failover_from: Optional[str] = None
     omp_resume_cur: Optional[str] = spec.get("omp_resume_file")
     cur_prompt = prompt
     total_turns = 0
@@ -1386,13 +1542,35 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     done_check_passed: Optional[bool] = None
     done_check_rc: Optional[int] = None
     last_turn: Dict[str, Any] = {}
+    partial_progress: Optional[Dict[str, Any]] = None
+    timeout_reason: Optional[str] = None
+    wrapup_used = False
 
     for attempt in range(max_cont + 1):
         remaining_s = int(timeout_s - (time.perf_counter() - t0))
         if remaining_s < 5:
+            if not last_turn:
+                last_turn = {
+                    "status": "error",
+                    "exit_code": -1,
+                    "answer": "",
+                    "turns": 0,
+                    "tool_calls": [],
+                    "usage": {},
+                    "stop_reason": "insufficient_timeout",
+                    "error": f"insufficient remaining time ({remaining_s}s) before turn start",
+                    "timeout_reason": None,
+                    "partial_progress": None,
+                }
+            elif last_turn.get("status") not in ("done", "turn_cap"):
+                timeout_reason = timeout_reason or f"continuation_budget_exhausted: <5s left of timeout_s={timeout_s} after attempt {attempt}"
+                last_turn["status"] = "timeout"
+                last_turn["exit_code"] = 124
+                last_turn["timeout_reason"] = timeout_reason
+                last_turn["error"] = last_turn.get("error") or timeout_reason
             break
         last_turn = _execute_single_backend_turn(
-            spec=spec,
+            spec=active_spec,
             prompt_text=cur_prompt,
             turn_timeout_s=remaining_s,
             work_dir=work_dir,
@@ -1402,24 +1580,196 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
             cancel_marker=cancel_marker,
             env=env,
         )
+        active_spec.pop("no_tools", None)
         omp_resume_cur = last_turn.get("next_omp_resume") or omp_resume_cur
         total_turns += int(last_turn.get("turns") or 0)
         all_tool_calls.extend(last_turn.get("tool_calls") or [])
+        if last_turn.get("partial_progress"):
+            partial_progress = last_turn["partial_progress"]
+        if last_turn.get("timeout_reason"):
+            timeout_reason = last_turn["timeout_reason"]
 
         st = str(last_turn.get("status") or "error")
         ans = str(last_turn.get("answer") or "")
+        err_txt = str(last_turn.get("error") or "")
+
+        # Automatic 1-shot failover (:8014 qwen4 <-> :8012 flash-next) on transient engine restart / 5xx
+        remaining_after = int(timeout_s - (time.perf_counter() - t0))
+        if (
+            not cancel_marker.is_file()
+            and not failover_used
+            and attempt < max_cont
+            and st == "error"
+            and backend in ("pi", "omp", "agy-sdk")
+            and remaining_after > 25
+            and _TRANSIENT_UPSTREAM_RE.search(err_txt)
+        ):
+            cur_alias = str((active_spec.get("routing") or {}).get("resolved_alias") or "")
+            raw_task_s = str(spec.get("raw_task") or prompt)
+            if cur_alias == "qwen4":
+                alt_alias = "flash-next"
+            elif cur_alias == "flash-next" and not _VISION_OR_LONG_CTX_RE.search(raw_task_s):
+                alt_alias = "qwen4"
+            else:
+                alt_alias = ""
+            if alt_alias:
+                try:
+                    alt_probes = probe_all_engines(timeout=1.5, include_workers=False)
+                    alt_probe_check = resolve_target_model(
+                        alt_alias,
+                        prompt=raw_task_s,
+                        snapshot=alt_probes,
+                        allow_failover=False,
+                    )
+                    if alt_probe_check.get("up") and alt_probe_check.get("resolved_alias") == alt_alias:
+                        alt_resolved = _resolve_subagent_route(
+                            role=role,
+                            model=alt_alias,
+                            effort=str(spec.get("effort") or "auto"),
+                            task=raw_task_s,
+                            backend=backend,
+                            snapshot=alt_probes,
+                            topology=str(active_spec.get("topology") or ""),
+                        )
+                        if alt_resolved.get("resolved_alias") == alt_alias:
+                            failover_used = True
+                            failover_from = cur_alias
+                            new_eff = str(alt_resolved.get("effort") or "auto")
+                            active_spec["routing"] = dict(alt_resolved)
+                            active_spec["effort"] = new_eff
+                            with log_path.open("a", encoding="utf-8") as lf:
+                                lf.write(
+                                    f"\n[auto-failover] {cur_alias} -> {alt_alias} (effort={new_eff}) "
+                                    f"after transient error: {redact_secrets(err_txt[:240])}\n"
+                                )
+                            continuations += 1
+                            continue
+                except Exception as _fexc:
+                    with log_path.open("a", encoding="utf-8") as lf:
+                        lf.write(f"\n[auto-failover skipped] {cur_alias} -> {alt_alias}: {redact_secrets(str(_fexc))}\n")
+
         if cancel_marker.is_file() or st in ("cancelled", "timeout", "error"):
             break
 
-        remaining_after = int(timeout_s - (time.perf_counter() - t0))
+        # Self-heal raw leaked `<tool_call><function=...>` text when zero real tools fired:
+        # fail over to an alternate healthy card (excluding the leaking card) or retry cleanly!
+        if (
+            not cancel_marker.is_file()
+            and not tool_leak_recovered
+            and attempt < max_cont
+            and remaining_after > 30
+            and backend in ("pi", "omp", "agy-sdk")
+            and detect_raw_tool_call_leak(ans, last_turn.get("tool_calls") or [])
+        ):
+            tool_leak_recovered = True
+            cur_card_id = str((active_spec.get("routing") or {}).get("card_id") or (active_spec.get("routing") or {}).get("resolved_alias") or "")
+            cur_alias = str((active_spec.get("routing") or {}).get("resolved_alias") or "")
+            raw_task_s = str(spec.get("raw_task") or prompt)
+            try:
+                alt_probes = probe_all_engines(timeout=1.2, include_workers=False)
+                alt_resolved = _resolve_subagent_route(
+                    role=role,
+                    model="auto",
+                    effort=str(spec.get("effort") or "auto"),
+                    task=raw_task_s,
+                    backend=backend,
+                    snapshot=alt_probes,
+                    topology=str(active_spec.get("topology") or "qwen4_primary"),
+                    mode=mode,
+                    files=spec.get("files"),
+                    exclude_card_ids=[cur_card_id, cur_alias] if cur_card_id else None,
+                )
+                if alt_resolved.get("up"):
+                    failover_used = True
+                    failover_from = cur_alias or cur_card_id
+                    active_spec["routing"] = dict(alt_resolved)
+                    active_spec["effort"] = str(alt_resolved.get("effort") or active_spec["effort"])
+                    with log_path.open("a", encoding="utf-8") as lf:
+                        lf.write(
+                            f"\n[tool-leak-recovery] detected raw <tool_call> text on `{cur_alias}` with 0 tool calls; "
+                            f"re-routing to `{alt_resolved.get('resolved_alias')}` (card=`{alt_resolved.get('card_id')}`, "
+                            f"effort={active_spec['effort']})\n"
+                        )
+            except Exception as _lexc:
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(f"\n[tool-leak-recovery] keeping current card after probe error: {_lexc}\n")
+            continuations += 1
+            cur_prompt = (
+                "Your previous response printed raw `<tool_call>` markup as text instead of invoking tools natively. "
+                "Do NOT emit `<tool_call>` XML text. Invoke your registered tools directly using native tool calls, "
+                "complete the entire task, verify your work, and end with SUBAGENT_RECEIPT."
+            )
+            continue
+
+        # Multi-turn recursive orchestrator persistence: if an `orchestrate`-mode agent spawned
+        # child subagents that are still running/queued or finished without being synthesized,
+        # wait for them and feed their structured receipts back into the SAME KV-cached session so it KEEPS GOING!
+        if (
+            mode == "orchestrate"
+            and not cancel_marker.is_file()
+            and attempt < max_cont
+            and remaining_after > 35
+            and st in ("done", "done_empty", "turn_cap")
+        ):
+            snap_children = _reconcile_all_jobs(None, None, True, 200)
+            direct_kids = [
+                j for j in (snap_children.get("jobs") or [])
+                if str(j.get("parent_job_id") or "") == job_id
+            ]
+            active_kids = [j for j in direct_kids if j.get("status") not in TERMINAL_STATUSES]
+            unreported_kids = [j for j in direct_kids if str(j.get("job_id")) not in reported_child_ids]
+            if active_kids:
+                wait_budget = min(180, max(15, remaining_after - 25))
+                t_wait0 = time.perf_counter()
+                while active_kids and (time.perf_counter() - t_wait0) < wait_budget and not cancel_marker.is_file():
+                    time.sleep(1.0)
+                    snap_children = _reconcile_all_jobs(None, None, True, 200)
+                    direct_kids = [
+                        j for j in (snap_children.get("jobs") or [])
+                        if str(j.get("parent_job_id") or "") == job_id
+                    ]
+                    active_kids = [j for j in direct_kids if j.get("status") not in TERMINAL_STATUSES]
+                unreported_kids = [j for j in direct_kids if str(j.get("job_id")) not in reported_child_ids]
+
+            if unreported_kids and not _SUBAGENT_RECEIPT_DONE_RE.search(ans):
+                for ck in unreported_kids:
+                    reported_child_ids.add(str(ck.get("job_id")))
+                continuations += 1
+                cur_prompt = build_pending_children_followup_prompt(job_id, unreported_kids)
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(
+                        f"\n[orchestrate-wave-continue] feeding {len(unreported_kids)} completed child receipt(s) "
+                        f"back to `{job_id}` (attempt {attempt + 2}/{max_cont + 1})\n"
+                    )
+                continue
+
+        if (
+            st == "turn_cap"
+            and not wrapup_used
+            and backend in ("pi", "omp")
+            and (not ans or last_turn.get("stop_reason") == "toolUse")
+            and attempt < max_cont
+            and remaining_after > 15
+        ):
+            wrapup_used = True
+            continuations += 1
+            active_spec["no_tools"] = True
+            cur_prompt = (
+                "Turn budget reached. Do NOT call any more tools. Immediately synthesize your complete final "
+                "Markdown report from what you already observed, and end with: "
+                "SUBAGENT_RECEIPT: status=DONE|BLOCKED evidence=<paths/checks> next=<none|action>"
+            )
+            continue
+
         if done_check and st in ("done", "done_empty", "turn_cap"):
             try:
                 chk = subprocess.run(
                     ["bash", "-lc", done_check],
                     cwd=str(work_dir),
+                    env=done_check_env,
                     capture_output=True,
                     text=True,
-                    timeout=min(60, max(5, remaining_after)),
+                    timeout=min(180, max(5, remaining_after)),
                     check=False,
                 )
                 done_check_rc = int(chk.returncode)
@@ -1474,7 +1824,18 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     tool_calls = all_tool_calls[:80]
     usage = last_turn.get("usage") or {}
     stop_reason = str(last_turn.get("stop_reason") or status)
-    err_msg = last_turn.get("error")
+    err_msg = redact_secrets(str(last_turn.get("error") or "").strip()) or None
+    timeout_reason = redact_secrets(str(last_turn.get("timeout_reason") or timeout_reason or "").strip()) or None
+    if last_turn.get("partial_progress"):
+        partial_progress = last_turn["partial_progress"]
+    if status == "timeout" and not timeout_reason:
+        timeout_reason = classify_timeout_reason(timeout_s, partial_progress)
+    if status in ("error", "timeout", "done_empty", "cancelled") and not err_msg:
+        err_msg = timeout_reason or f"job ended with status={status} (exit_code={exit_code}, stop_reason={stop_reason or 'unknown'})"
+    if status == "done":
+        partial_progress = None
+        timeout_reason = None
+
     resolved_session_path = str(last_turn.get("session_path") or session_path)
 
     elapsed_s = round(time.perf_counter() - t0, 2)
@@ -1493,6 +1854,8 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
         "usage": usage,
         "answer": answer,
         "error": err_msg,
+        "timeout_reason": timeout_reason,
+        "partial_progress": partial_progress,
         "session_path": resolved_session_path,
         "output_sha16": output_sha16,
         "file_sha16s": file_sha16s,
@@ -1500,13 +1863,20 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
         "done_check_passed": done_check_passed,
         "done_check_rc": done_check_rc,
         "continuations": continuations,
+        "failover_from": failover_from,
+        "effective_model_alias": str((active_spec.get("routing") or {}).get("resolved_alias") or ""),
+        "effective_model_id": str((active_spec.get("routing") or {}).get("model_id") or ""),
+        "effective_effort": str(active_spec.get("effort") or ""),
     }
 
-    # Optional two-stage read-only verifier pass when verify=True on primary spawn
+    # Optional two-stage read-only cross-card independent verifier when verify=True
     if bool(spec.get("verify")) and status in ("done", "done_empty", "turn_cap") and not cancel_marker.is_file():
+        worker_card_id = str((active_spec.get("routing") or {}).get("card_id") or (active_spec.get("routing") or {}).get("resolved_alias") or "")
+        worker_alias = str((active_spec.get("routing") or {}).get("resolved_alias") or "")
+        v_excl = [x for x in (worker_card_id, worker_alias) if x]
         v_job = _spawn_job_record_and_spec(
             task=(
-                f"Independently verify the result of job `{job_id}` (role={role}, backend={backend}).\n"
+                f"Independently verify the result of job `{job_id}` (role={role}, mode={mode}, backend={backend}, card={worker_card_id or worker_alias}).\n"
                 f"Original task: {str(spec.get('raw_task') or '')[:2000]}\n"
                 f"Worker status: {status} (exit_code={exit_code})\n"
                 f"Worker answer:\n{answer[:6000]}\n"
@@ -1514,6 +1884,7 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
                 "Check any cited files or claims in cwd without modifying files. End with VERIFY_PASS or VERIFY_FAIL."
             ),
             role="verifier",
+            mode="single",
             model="auto",
             effort="auto",
             backend=backend if backend in ("pi", "omp", "agy-sdk") else "pi",
@@ -1525,6 +1896,9 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
             timeout_s=min(180, timeout_s),
             batch_id=spec.get("batch_id"),
             parent_job_id=job_id,
+            parent_lane=spec.get("agy_lane"),
+            topology=str(active_spec.get("topology") or "qwen4_primary"),
+            exclude_card_ids=v_excl or None,
             launch_detached=False,
         )
         v_res = _execute_job_spec_sync(v_job["spec"])
@@ -1580,6 +1954,7 @@ def _spawn_job_record_and_spec(
     verify: bool,
     session_id: Optional[str],
     timeout_s: int,
+    max_turns: Optional[int] = None,
     batch_id: Optional[str] = None,
     parent_job_id: Optional[str] = None,
     parent_lane: Optional[str] = None,
@@ -1595,27 +1970,90 @@ def _spawn_job_record_and_spec(
     topology: str = "",
     include_gestalt: bool = True,
     custom_api: Optional[Dict[str, Any]] = None,
+    mode: str = "auto",
+    depth: Optional[int] = None,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    max_children: int = DEFAULT_MAX_CHILDREN,
+    max_waves: int = DEFAULT_MAX_WAVES,
+    exclude_card_ids: Optional[List[str]] = None,
+    reserved_by_card: Optional[Dict[str, int]] = None,
+    enforce_child_budget: bool = True,
 ) -> Dict[str, Any]:
     _ensure_state_dirs()
     job_id = f"sub-{uuid.uuid4().hex[:10]}"
     preset = ROLE_PRESETS[role]
     eff_ro = preset["read_only"] if read_only is None else bool(read_only)
     topo_id = _normalize_topology(topology)
+
+    snap_jobs = _read_jobs_unlocked()
+    jobs_map = snap_jobs.get("jobs") or {}
+
+    # Derive depth from parent_job_id & enforce recursion/child-count guardrails
+    derived_depth = int(depth) if depth is not None else 0
+    derived_max_depth = int(max_depth)
+    if parent_job_id and isinstance(jobs_map.get(parent_job_id), dict):
+        pjob = jobs_map[parent_job_id]
+        if depth is None:
+            derived_depth = int(pjob.get("depth") or 0) + 1
+        if pjob.get("max_depth") is not None:
+            derived_max_depth = min(derived_max_depth, int(pjob["max_depth"]))
+        # Verifier children bypass child_budget slightly if spawned by verify=True; regular children enforce strictly
+        if enforce_child_budget and role != "verifier":
+            ok_budget, budget_err = check_child_budget(jobs_map, parent_job_id)
+            if not ok_budget:
+                raise ValueError(budget_err)
+
+    eff_mode, eff_depth, eff_max_depth = resolve_execution_mode(
+        role,
+        mode,
+        depth=derived_depth,
+        max_depth=derived_max_depth,
+        read_only=eff_ro,
+    )
+    eff_max_children = max(1, min(int(max_children), 64))
+    eff_max_waves = max(1, min(int(max_waves), 12))
+
+    # Automatic cross-card independence for verifier/auditor/reviewer children:
+    # if sibling implementers (or the parent orchestrator) all ran on a single card,
+    # exclude that card so verification runs on a different healthy card/model when available!
+    eff_exclude_cards: Optional[List[str]] = list(exclude_card_ids) if exclude_card_ids else None
+    if eff_exclude_cards is None and parent_job_id and role in ("verifier", "auditor", "reviewer"):
+        sib_cards = {
+            str(sj.get("card_id") or "")
+            for sj in jobs_map.values()
+            if isinstance(sj, dict)
+            and str(sj.get("parent_job_id") or "") == parent_job_id
+            and str(sj.get("role") or "") in ("implementer", "general", "coordinator", "orchestrator")
+            and str(sj.get("card_id") or "")
+        }
+        if len(sib_cards) == 1:
+            eff_exclude_cards = list(sib_cards)
+        elif not sib_cards and isinstance(jobs_map.get(parent_job_id), dict):
+            pcid = str(jobs_map[parent_job_id].get("card_id") or "")
+            if pcid:
+                eff_exclude_cards = [pcid]
+
+    live_res = dict(reserved_by_card) if reserved_by_card is not None else compute_in_flight_reservations(jobs_map)
+    snap_probe = probe_snapshot or _cached_probe(timeout=0.35)
     resolved = _resolve_subagent_route(
         role,
         model,
         effort,
         task,
         backend,
-        snapshot=probe_snapshot,
+        snapshot=snap_probe,
         topology=topo_id,
         custom_api=custom_api,
+        mode=eff_mode,
+        files=files,
+        reserved_by_card=live_res,
+        exclude_card_ids=eff_exclude_cards,
     )
 
     log_path = LOGS_DIR / f"{job_id}.log"
     meta_path = LOGS_DIR / f"{job_id}.meta.json"
 
-    # Session path handling (reused for local_subagent_send -> SGLang KV prefix cache)
+    # Session path handling (reused for local_subagent_send -> Zeta KV prefix cache)
     omp_sess_dir = Path(omp_session_dir_override) if omp_session_dir_override else (SESSIONS_DIR / f"omp-{job_id}")
     omp_sess_uuid = omp_session_uuid_override or str(uuid.uuid4())
     if session_id and str(session_id).strip():
@@ -1642,13 +2080,28 @@ def _spawn_job_record_and_spec(
     eff_parent_conv = eff_parent_lane or env_conv_id
 
     prompt = _build_worker_prompt(task, role, files=files, prior_turns=prior_turns, done_check=done_check)
+    if eff_mode == "orchestrate" and not prior_turns:
+        fleet_b = (snap_probe or {}).get("fleet_budget") or compute_fleet_concurrency_budget(
+            (snap_probe or {}).get("engines") or [], live_res
+        )
+        orch_block = build_orchestrator_protocol_block(
+            job_id=job_id,
+            parent_lane=str(eff_parent_conv or ""),
+            depth=eff_depth,
+            max_depth=eff_max_depth,
+            max_children=eff_max_children,
+            max_waves=eff_max_waves,
+            topology=topo_id,
+            fleet_budget=fleet_b,
+        )
+        prompt = f"{orch_block}\n\n{prompt}"
+
     gestalt_included = False
     is_smoke_task = bool(_SMOKE_TEST_RE.search(task))
     if bool(include_gestalt) and not is_smoke_task and not prior_turns:
         try:
-            snap_jobs = _read_jobs_unlocked()
             sibs: List[Dict[str, Any]] = []
-            for sjid, sj in (snap_jobs.get("jobs") or {}).items():
+            for sjid, sj in jobs_map.items():
                 if not isinstance(sj, dict):
                     continue
                 if str(sj.get("status") or "") in ("running", "queued"):
@@ -1669,12 +2122,26 @@ def _spawn_job_record_and_spec(
                 cwd=cwd,
                 owned_files=files,
                 sibling_workers=sibs[:6],
+                max_tokens=int(preset.get("gestalt_max_tokens") or 2200),
             )
             if g_pkt:
                 prompt = f"{g_pkt}\n\n{prompt}"
                 gestalt_included = True
         except Exception:
             pass
+
+    eff_max_turns = max(
+        1,
+        min(
+            int(
+                max_turns
+                if max_turns is not None
+                else (60 if eff_mode == "orchestrate" else (preset.get("default_max_turns") or 36))
+            ),
+            120,
+        ),
+    )
+    resolved_card_id = str(resolved.get("card_id") or resolved.get("resolved_alias") or "")
 
     spec: Dict[str, Any] = {
         "job_id": job_id,
@@ -1683,6 +2150,12 @@ def _spawn_job_record_and_spec(
         "parent_conv_id": eff_parent_conv,
         "agy_lane": eff_parent_lane or env_conv_id,
         "role": role,
+        "mode": eff_mode,
+        "depth": eff_depth,
+        "max_depth": eff_max_depth,
+        "max_children": eff_max_children,
+        "max_waves": eff_max_waves,
+        "card_id": resolved_card_id,
         "backend": backend,
         "topology": topo_id,
         "gestalt_included": gestalt_included,
@@ -1690,7 +2163,8 @@ def _spawn_job_record_and_spec(
         "read_only": eff_ro,
         "verify": bool(verify),
         "done_check": (done_check or "").strip(),
-        "max_continuations": max(0, min(int(max_continuations), 4)),
+        "max_continuations": max(0, min(int(max_continuations), 8 if eff_mode == "orchestrate" else 4)),
+        "max_turns": eff_max_turns,
         "cwd": cwd,
         "files": files or [],
         "raw_task": task,
@@ -1717,6 +2191,12 @@ def _spawn_job_record_and_spec(
         "agy_lane": eff_parent_lane or env_conv_id,
         "task_preview": task.strip().replace("\n", " ")[:180],
         "role": role,
+        "mode": eff_mode,
+        "depth": eff_depth,
+        "max_depth": eff_max_depth,
+        "max_children": eff_max_children,
+        "max_waves": eff_max_waves,
+        "card_id": resolved_card_id,
         "backend": backend,
         "topology": topo_id,
         "gestalt_included": gestalt_included,
@@ -2074,7 +2554,7 @@ def _sanitize_custom_api_spec(
     if backend_norm != "custom-api":
         return None, None
     if not isinstance(custom_api, dict):
-        return "backend='custom-api' requires a `custom_api` object ({base_url, model, api_type?, api_key_env?|secret_cmd_name?})", None
+        return "backend='custom-api' requires a `custom_api` object ({base_url, model, api_type?, api_key_env?|orchee_secret_name?})", None
     base_url = str(custom_api.get("base_url") or "").strip()
     model = str(custom_api.get("model") or "").strip()
     if not base_url:
@@ -2085,16 +2565,16 @@ def _sanitize_custom_api_spec(
     if protocol not in ("openai", "anthropic"):
         return f"custom_api.api_type must be 'openai' or 'anthropic', got {protocol!r}", None
     api_key_env = str(custom_api.get("api_key_env") or "").strip()
-    secret_cmd_name = str(custom_api.get("secret_cmd_name") or "").strip()
+    orchee_secret_name = str(custom_api.get("orchee_secret_name") or "").strip()
     extra_headers = custom_api.get("extra_headers") if isinstance(custom_api.get("extra_headers"), dict) else None
 
-    reserved = {"base_url", "model", "api_type", "protocol", "api_key_env", "secret_cmd_name", "extra_headers"}
+    reserved = {"base_url", "model", "api_type", "protocol", "api_key_env", "orchee_secret_name", "extra_headers"}
     extra_kwargs = {k: v for k, v in custom_api.items() if k not in reserved}
     try:
         auth = validate_custom_api_auth_spec(
             base_url=base_url,
             api_key_env=api_key_env,
-            secret_cmd_name=secret_cmd_name,
+            orchee_secret_name=orchee_secret_name,
             extra_headers=extra_headers,
             **extra_kwargs,
         )
@@ -2107,7 +2587,7 @@ def _sanitize_custom_api_spec(
         "protocol": protocol,
         "api_type": protocol,
         "api_key_env": auth["ref"] if auth["mode"] == "env" else "",
-        "secret_cmd_name": auth["ref"] if auth["mode"] == "orchee" else "",
+        "orchee_secret_name": auth["ref"] if auth["mode"] == "orchee" else "",
         "extra_headers": {str(k): str(v) for k, v in extra_headers.items()} if extra_headers else None,
     }
 
@@ -2117,7 +2597,7 @@ def _validate_spawn_args(
     role: str,
     backend: str,
     cwd: Optional[str],
-    timeout_s: int,
+    timeout_s: Optional[int],
 ) -> Tuple[Optional[str], str, str, str, Path, int]:
     task_s = (task or "").strip()
     if not task_s:
@@ -2135,7 +2615,8 @@ def _validate_spawn_args(
         work_dir = work_dir.resolve()
     else:
         work_dir = Path.cwd().resolve()
-    t_clamped = max(5, min(int(timeout_s), 3600))
+    raw_to = int(timeout_s) if (timeout_s is not None and int(timeout_s) > 0) else int(ROLE_PRESETS[role_norm].get("default_timeout_s") or 600)
+    t_clamped = max(5, min(raw_to, 3600))
     return None, task_s, role_norm, backend_norm, work_dir, t_clamped
 
 
@@ -2147,7 +2628,7 @@ def _validate_spawn_args(
         "Spawns a detached worker (`pi`, `omp`, `agy-sdk`, `codex`, `grok`, `claude`, or `custom-api`) with role presets "
         "(`explorer`, `verifier`, `auditor`, `implementer`, `researcher`, `coordinator`, `orchestrator`, `general`, `reviewer`), "
         "topology-aware Qwen4-first/cooperative routing, optional Gestalt Turn-1 context injection (`include_gestalt=True`), "
-        "optional `custom_api` SSE config (`api_key_env`/`secret_cmd_name` only), optional parent_job_id / parent_lane nesting, "
+        "optional `custom_api` SSE config (`api_key_env`/`orchee_secret_name` only), optional parent_job_id / parent_lane nesting, "
         "persisted session for KV prefix cache reuse, and flock-atomic job tracking."
     ),
     meta=APP_CALLABLE_META,
@@ -2163,14 +2644,20 @@ async def local_subagent_spawn(
     read_only: Optional[bool] = None,
     verify: bool = False,
     session_id: Optional[str] = None,
-    timeout_s: int = 600,
+    timeout_s: Optional[int] = None,
     parent_job_id: Optional[str] = None,
     parent_lane: Optional[str] = None,
     done_check: str = "",
     max_continuations: int = 2,
+    max_turns: Optional[int] = None,
     topology: str = "",
     include_gestalt: bool = True,
     custom_api: Optional[Dict[str, Any]] = None,
+    mode: str = "auto",
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    max_children: int = DEFAULT_MAX_CHILDREN,
+    max_waves: int = DEFAULT_MAX_WAVES,
+    exclude_card_ids: Optional[List[str]] = None,
 ) -> types.CallToolResult:
     t0 = time.perf_counter()
     err, task_s, role_norm, backend_norm, work_dir, t_clamped = _validate_spawn_args(
@@ -2192,28 +2679,41 @@ async def local_subagent_spawn(
         )
 
     clean_parent_jid = (str(parent_job_id or "").strip() or None)
-    spawned = await asyncio.to_thread(
-        _spawn_job_record_and_spec,
-        task=task_s,
-        role=role_norm,
-        model=model,
-        effort=effort,
-        backend=backend_norm,
-        cwd=str(work_dir),
-        files=files,
-        read_only=read_only,
-        verify=bool(verify),
-        session_id=session_id,
-        timeout_s=t_clamped,
-        parent_job_id=clean_parent_jid,
-        parent_lane=parent_lane,
-        done_check=done_check,
-        max_continuations=max_continuations,
-        launch_detached=True,
-        topology=topology,
-        include_gestalt=bool(include_gestalt),
-        custom_api=safe_custom_api,
-    )
+    try:
+        spawned = await asyncio.to_thread(
+            _spawn_job_record_and_spec,
+            task=task_s,
+            role=role_norm,
+            model=model,
+            effort=effort,
+            backend=backend_norm,
+            cwd=str(work_dir),
+            files=files,
+            read_only=read_only,
+            verify=bool(verify),
+            session_id=session_id,
+            timeout_s=t_clamped,
+            max_turns=max_turns,
+            parent_job_id=clean_parent_jid,
+            parent_lane=parent_lane,
+            done_check=done_check,
+            max_continuations=max_continuations,
+            launch_detached=True,
+            topology=topology,
+            include_gestalt=bool(include_gestalt),
+            custom_api=safe_custom_api,
+            mode=mode,
+            max_depth=max_depth,
+            max_children=max_children,
+            max_waves=max_waves,
+            exclude_card_ids=exclude_card_ids,
+        )
+    except ValueError as vexc:
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Error: {vexc}")],
+            structured_content={"status": "error", "error": str(vexc)},
+            is_error=True,
+        )
     j = spawned["job"]
     spawn_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     out = {
@@ -2222,6 +2722,10 @@ async def local_subagent_spawn(
         "parent_lane": j.get("agy_lane"),
         "status": j["status"],
         "role": j["role"],
+        "mode": j.get("mode", "single"),
+        "depth": j.get("depth", 0),
+        "max_depth": j.get("max_depth", DEFAULT_MAX_DEPTH),
+        "card_id": j.get("card_id", j["model"]),
         "backend": j["backend"],
         "topology": j.get("topology"),
         "gestalt_included": bool(j.get("gestalt_included")),
@@ -2241,9 +2745,9 @@ async def local_subagent_spawn(
         "cloud_quota_cost": "$0 (100% local LAN)" if backend_norm in ("pi", "omp", "agy-sdk") else f"external/handoff ({backend_norm})",
     }
     summary = (
-        f"Spawned `{j['job_id']}` (`status={j['status']}`) | role=`{j['role']}` "
-        f"backend=`{j['backend']}` model=`{j['model']}` (`{j['model_id']}`) "
-        f"effort=`{j['effort']}` read_only={j['read_only']} pid={j['pid']} ({spawn_ms} ms)"
+        f"Spawned `{j['job_id']}` (`status={j['status']}`) | role=`{j['role']}` mode=`{out['mode']}` "
+        f"d={out['depth']}/{out['max_depth']} card=`{out['card_id']}` backend=`{j['backend']}` "
+        f"model=`{j['model']}` (`{j['model_id']}`) effort=`{j['effort']}` read_only={j['read_only']} pid={j['pid']} ({spawn_ms} ms)"
     )
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=summary)],
@@ -2335,6 +2839,8 @@ async def _wait_for_jobs_impl(
                         "log_path": j.get("log_path"),
                         "answer": j.get("answer") or "",
                         "error": j.get("error"),
+                        "timeout_reason": j.get("timeout_reason"),
+                        "partial_progress": j.get("partial_progress"),
                         "verifier_job_id": j.get("verifier_job_id"),
                         "verification": j.get("verification"),
                     }
@@ -2362,7 +2868,7 @@ async def local_subagent_fanout(
     default_backend: str = "pi",
     verify: bool = False,
     wait: bool = False,
-    timeout_s: int = 600,
+    timeout_s: Optional[int] = None,
     parent_job_id: Optional[str] = None,
     parent_lane: Optional[str] = None,
     topology: str = "",
@@ -2384,11 +2890,20 @@ async def local_subagent_fanout(
             is_error=True,
         )
 
-    conc = max(1, min(int(concurrency), MAX_ASYNC_FANOUT_CONCURRENCY))
+    shared_snap = await asyncio.to_thread(_cached_probe, 0.35)
+    fleet_b = (shared_snap or {}).get("fleet_budget") or compute_fleet_concurrency_budget(
+        (shared_snap or {}).get("engines") or []
+    )
+    req_conc = int(concurrency)
+    if req_conc <= 0:
+        req_conc = int(fleet_b.get("recommended_concurrency") or 8)
+    conc = max(1, min(req_conc, MAX_ASYNC_FANOUT_CONCURRENCY))
     t0 = time.perf_counter()
     batch_id = f"batch-{uuid.uuid4().hex[:8]}"
-    shared_snap = await asyncio.to_thread(_cached_probe, 0.35)
     clean_default_pjid = (str(parent_job_id or "").strip() or None)
+
+    # Anti-stampede live reservation map updated after EVERY task placement across all cards!
+    running_reservations = compute_in_flight_reservations((_read_jobs_unlocked() or {}).get("jobs") or {})
 
     created_jobs: List[Dict[str, Any]] = []
     for idx, raw_item in enumerate(tasks):
@@ -2404,12 +2919,13 @@ async def local_subagent_fanout(
                 is_error=True,
             )
 
+        item_to = item.get("timeout_s") if item.get("timeout_s") is not None else timeout_s
         err, task_s, role_norm, backend_norm, work_dir, t_clamped = _validate_spawn_args(
             str(item.get("task") or ""),
             str(item.get("role") or "implementer"),
             str(item.get("backend") or default_backend or "pi"),
             item.get("cwd"),
-            int(item.get("timeout_s") or timeout_s),
+            int(item_to) if item_to is not None else None,
         )
         if err:
             return types.CallToolResult(
@@ -2430,32 +2946,50 @@ async def local_subagent_fanout(
             )
 
         item_pjid = (str(item.get("parent_job_id") or "").strip() or clean_default_pjid)
-        res = await asyncio.to_thread(
-            _spawn_job_record_and_spec,
-            task=task_s,
-            role=role_norm,
-            model=str(item.get("model") or default_model or "auto"),
-            effort=str(item.get("effort") or default_effort or "auto"),
-            backend=backend_norm,
-            cwd=str(work_dir),
-            files=item.get("files"),
-            read_only=item.get("read_only"),
-            verify=bool(item.get("verify", verify)),
-            session_id=item.get("session_id"),
-            timeout_s=t_clamped,
-            batch_id=batch_id,
-            parent_job_id=item_pjid,
-            parent_lane=item.get("parent_lane") or parent_lane,
-            done_check=str(item.get("done_check") or ""),
-            max_continuations=int(item.get("max_continuations", 2) or 0),
-            initial_status="queued",
-            launch_detached=False,
-            probe_snapshot=shared_snap,
-            topology=str(item.get("topology") or topology or ""),
-            include_gestalt=bool(item.get("include_gestalt", include_gestalt)),
-            custom_api=safe_ca,
-        )
-        created_jobs.append(res["job"])
+        try:
+            res = await asyncio.to_thread(
+                _spawn_job_record_and_spec,
+                task=task_s,
+                role=role_norm,
+                model=str(item.get("model") or default_model or "auto"),
+                effort=str(item.get("effort") or default_effort or "auto"),
+                backend=backend_norm,
+                cwd=str(work_dir),
+                files=item.get("files"),
+                read_only=item.get("read_only"),
+                verify=bool(item.get("verify", verify)),
+                session_id=item.get("session_id"),
+                timeout_s=t_clamped,
+                max_turns=(int(item["max_turns"]) if item.get("max_turns") is not None else None),
+                batch_id=batch_id,
+                parent_job_id=item_pjid,
+                parent_lane=item.get("parent_lane") or parent_lane,
+                done_check=str(item.get("done_check") or ""),
+                max_continuations=int(item.get("max_continuations", 2) or 0),
+                initial_status="queued",
+                launch_detached=False,
+                probe_snapshot=shared_snap,
+                topology=str(item.get("topology") or topology or ""),
+                include_gestalt=bool(item.get("include_gestalt", include_gestalt)),
+                custom_api=safe_ca,
+                mode=str(item.get("mode") or "single"),
+                exclude_card_ids=item.get("exclude_card_ids"),
+                reserved_by_card=dict(running_reservations),
+            )
+        except ValueError as vexc:
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"Error in task #{idx + 1}: {vexc}")],
+                structured_content={"status": "error", "error": f"task #{idx + 1}: {vexc}"},
+                is_error=True,
+            )
+        job_obj = res["job"]
+        placed_cid = str(job_obj.get("card_id") or "")
+        placed_alias = str(job_obj.get("model") or "")
+        if placed_cid:
+            running_reservations[placed_cid] = running_reservations.get(placed_cid, 0) + 1
+        if placed_alias and placed_alias != placed_cid:
+            running_reservations[placed_alias] = running_reservations.get(placed_alias, 0) + 1
+        created_jobs.append(job_obj)
 
     job_ids = [j["job_id"] for j in created_jobs]
     batch_cfg = {
@@ -2504,6 +3038,8 @@ async def local_subagent_fanout(
                     "job_id": j["job_id"],
                     "parent_job_id": j.get("parent_job_id"),
                     "role": j["role"],
+                    "mode": j.get("mode", "single"),
+                    "card_id": j.get("card_id", j["model"]),
                     "backend": j["backend"],
                     "model": j["model"],
                     "effort": j["effort"],
@@ -2696,6 +3232,8 @@ async def local_subagent_result(
         "answer": answer,
         "log_tail": log_tail,
         "error": j.get("error"),
+        "timeout_reason": j.get("timeout_reason"),
+        "partial_progress": j.get("partial_progress"),
         "verifier_job_id": j.get("verifier_job_id"),
         "verification": j.get("verification"),
     }
@@ -2849,14 +3387,15 @@ async def local_subagent_send(
     title="Cancel Local Subagent",
     description=(
         "Cleanly terminate a running/queued local subagent process group (SIGTERM -> SIGKILL fallback) "
-        "and mark status='cancelled'."
+        "and mark status='cancelled'. With cascade=True (default), also cancels all running/queued descendant children."
     ),
     meta=APP_CALLABLE_META,
 )
-async def local_subagent_cancel(job_id: str) -> types.CallToolResult:
+async def local_subagent_cancel(job_id: str, cascade: bool = True) -> types.CallToolResult:
     jid = (job_id or "").strip()
-    snap = await asyncio.to_thread(_reconcile_all_jobs, jid, None, True, 1)
-    if not snap["jobs"]:
+    snap = await asyncio.to_thread(_reconcile_all_jobs, None, None, True, 500)
+    jobs_by_id = {str(x["job_id"]): x for x in (snap.get("jobs") or []) if isinstance(x, dict)}
+    if jid not in jobs_by_id:
         err = f"Unknown job_id '{jid}'"
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=f"Error: {err}")],
@@ -2864,12 +3403,16 @@ async def local_subagent_cancel(job_id: str) -> types.CallToolResult:
             is_error=True,
         )
 
-    j = snap["jobs"][0]
-    if j.get("status") in TERMINAL_STATUSES:
+    target_ids = collect_subtree_job_ids(jobs_by_id, jid) if cascade else [jid]
+    j = jobs_by_id[jid]
+    active_targets = [tid for tid in target_ids if (jobs_by_id.get(tid) or {}).get("status") not in TERMINAL_STATUSES]
+
+    if not active_targets:
         out = {
             "job_id": jid,
             "status": j["status"],
             "already_finished": True,
+            "cancelled_ids": [],
             "elapsed_s": j.get("elapsed_s"),
         }
         return types.CallToolResult(
@@ -2878,31 +3421,147 @@ async def local_subagent_cancel(job_id: str) -> types.CallToolResult:
         )
 
     _ensure_state_dirs()
-    (SPECS_DIR / f"{jid}.cancelled").write_text(_utc_now() + "\n", encoding="utf-8")
+    now_iso = _utc_now()
+    for tid in active_targets:
+        (SPECS_DIR / f"{tid}.cancelled").write_text(now_iso + "\n", encoding="utf-8")
 
-    # Mark cancelled immediately so batch supervisor / reconciliation won't race
     def _mark_cancelled(data: Dict[str, Any]) -> None:
-        cur = (data.get("jobs") or {}).get(jid)
-        if cur is not None:
-            cur["status"] = "cancelled"
-            cur["finished_at"] = _utc_now()
-            if cur.get("started_epoch"):
-                cur["elapsed_s"] = round(max(0.0, time.time() - float(cur["started_epoch"])), 2)
-            cur["error"] = "cancelled by local_subagent_cancel"
+        for tid in active_targets:
+            cur = (data.get("jobs") or {}).get(tid)
+            if cur is not None and cur.get("status") not in TERMINAL_STATUSES:
+                cur["status"] = "cancelled"
+                cur["finished_at"] = now_iso
+                if cur.get("started_epoch"):
+                    cur["elapsed_s"] = round(max(0.0, time.time() - float(cur["started_epoch"])), 2)
+                cur["error"] = (
+                    "cancelled by local_subagent_cancel"
+                    if tid == jid
+                    else f"cascade-cancelled from parent `{jid}`"
+                )
 
     _mutate_jobs(_mark_cancelled)
-    await asyncio.to_thread(_kill_pid_or_pgid, j.get("pid"), j.get("pgid"), 1.5)
+    for tid in active_targets:
+        tj = jobs_by_id.get(tid) or {}
+        await asyncio.to_thread(_kill_pid_or_pgid, tj.get("pid"), tj.get("pgid"), 1.5)
 
     out = {
         "job_id": jid,
         "status": "cancelled",
         "already_finished": False,
+        "cascade": bool(cascade),
+        "cancelled_ids": active_targets,
         "pid": j.get("pid"),
         "pgid": j.get("pgid"),
     }
     return types.CallToolResult(
-        content=[types.TextContent(type="text", text=f"Cancelled job `{jid}` (pid={j.get('pid')}).")],
+        content=[
+            types.TextContent(
+                type="text",
+                text=f"Cancelled `{jid}` ({len(active_targets)} job(s): {', '.join(f'`{x}`' for x in active_targets)}).",
+            )
+        ],
         structured_content=out,
+    )
+
+
+@mcp.tool(
+    name="local_swarm_orchestrate",
+    title="Launch Multi-Wave Multi-Card Local Orchestrator",
+    description=(
+        "Launch a persistent autonomous orchestrator (`mode='orchestrate'`, $0 cloud quota) that decomposes a complex "
+        "objective into focused execution subagents spread across all healthy GPU cards, reacts to child results across "
+        "multiple waves, runs cross-card independent verification, and keeps going until verified completion."
+    ),
+    meta=APP_CALLABLE_META,
+)
+async def local_swarm_orchestrate(
+    objective: str,
+    cwd: Optional[str] = None,
+    topology: str = "multi_card_spread",
+    model: str = "auto",
+    effort: str = "auto",
+    backend: str = "pi",
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    max_children: int = DEFAULT_MAX_CHILDREN,
+    max_waves: int = DEFAULT_MAX_WAVES,
+    verify: bool = False,
+    done_check: str = "",
+    timeout_s: int = 900,
+    wait: bool = False,
+    parent_lane: Optional[str] = None,
+    files: Optional[List[str]] = None,
+    include_gestalt: bool = True,
+) -> types.CallToolResult:
+    spawn_res = await local_subagent_spawn(
+        task=objective,
+        role="orchestrator",
+        mode="orchestrate",
+        model=model,
+        effort=effort,
+        backend=backend,
+        cwd=cwd,
+        files=files,
+        read_only=False,
+        verify=bool(verify),
+        timeout_s=timeout_s,
+        parent_lane=parent_lane,
+        done_check=done_check,
+        max_continuations=max(2, min(int(max_waves), 8)),
+        max_depth=max_depth,
+        max_children=max_children,
+        max_waves=max_waves,
+        topology=topology,
+        include_gestalt=bool(include_gestalt),
+    )
+    if spawn_res.is_error or not wait:
+        return spawn_res
+
+    jid = str((spawn_res.structured_content or {}).get("job_id") or "")
+    wait_res = await _wait_for_jobs_impl(
+        job_ids=[jid],
+        timeout_s=max(30, min(int(timeout_s), 3600)),
+        poll_interval_s=1.0,
+    )
+    snap = await asyncio.to_thread(_reconcile_all_jobs, None, None, True, 300)
+    jobs_by_id = {str(x["job_id"]): x for x in (snap.get("jobs") or []) if isinstance(x, dict)}
+    tree = build_job_tree(jobs_by_id, root_job_id=jid)
+    wait_res["tree"] = tree
+    tree_md = format_job_tree_markdown(tree)
+    final_ans = ((wait_res.get("results") or [{}])[0]).get("answer") or ""
+    txt = f"{tree_md}\n\n{final_ans[:8000]}"
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=txt)],
+        structured_content=wait_res,
+    )
+
+
+@mcp.tool(
+    name="local_subagent_tree",
+    title="Inspect Multi-Card Subagent Execution Tree",
+    description=(
+        "Inspect the live recursive parent->child->grandchild execution tree across GPU cards "
+        "(optionally rooted at job_id), showing mode, depth, card placement, status, and done_check."
+    ),
+    meta=STATUS_UI_META,
+)
+async def local_subagent_tree(
+    job_id: Optional[str] = None,
+    limit: int = 25,
+) -> types.CallToolResult:
+    snap = await asyncio.to_thread(_reconcile_all_jobs, None, None, True, 300)
+    jobs_by_id = {str(x["job_id"]): x for x in (snap.get("jobs") or []) if isinstance(x, dict)}
+    root_id = (job_id or "").strip() or None
+    tree = build_job_tree(jobs_by_id, root_job_id=root_id, limit=limit)
+    if root_id and tree["total_nodes"] == 0:
+        err = f"Unknown job_id '{root_id}'"
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Error: {err}")],
+            structured_content={"status": "not_found", "error": err},
+            is_error=True,
+        )
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=format_job_tree_markdown(tree))],
+        structured_content=tree,
     )
 
 
@@ -2938,7 +3597,7 @@ def _load_local_swarm_ui_mod() -> Any:
     global _LOCAL_SWARM_UI_MOD
     if _LOCAL_SWARM_UI_MOD is not None:
         return _LOCAL_SWARM_UI_MOD
-    ui_script = (Path.home() / ".local/bin/local-swarm-ui")
+    ui_script = Path("~/.local/bin/local-swarm-ui")
     if not ui_script.is_file():
         return None
     loader = importlib.machinery.SourceFileLoader("local_swarm_ui_fallback", str(ui_script))
@@ -3699,11 +4358,19 @@ async def local_swarm_gestalt(lane_id: str = "", query: str = "") -> types.CallT
 
     res = await asyncio.to_thread(_build)
     ok = bool(res.get("ok"))
+    lr = res.get("live_registry") or {}
+    lr_toks = lr.get("manifest_tokens", 0)
+    lr_sdks = (lr.get("sdks") or {}).get("sdk_count", 0)
+    lr_runs = (lr.get("training_gpu") or {}).get("running_count", 0)
+    lr_md = str(res.get("live_registry_md") or "").strip()
     txt = (
         f"Gestalt loaded (lane={res.get('lane8') or 'cluster'}, "
         f"skills={res.get('skills_count', 0)}, matched={len(res.get('matched_skills') or [])}, "
-        f"backends={len(res.get('handoff_backends') or [])})"
+        f"backends={len(res.get('handoff_backends') or [])}, "
+        f"live_registry={lr_toks}tok/{lr_sdks}sdks/{lr_runs}gpu_runs)"
     )
+    if lr_md:
+        txt = f"{txt}\n\n{lr_md}"
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=txt)],
         structured_content=res,

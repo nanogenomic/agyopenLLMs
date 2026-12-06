@@ -1,0 +1,62 @@
+{
+  "cards": [
+    {
+      "id": "gpu0-primary",
+      "alias": "qwen4",
+      "base_url": "http://127.0.0.1:8014/v1",
+      "metrics_url": "http://127.0.0.1:8014/metrics",
+      "default_model": "qwen4-35b-a3b",
+      "default_ctx": 1048576,
+      "max_slots": 32,
+      "capabilities": ["reasoning", "coding", "fast_scout", "orchestrate", "tools"],
+      "valid_efforts": ["off", "low", "high", "xhigh"],
+      "tier": "tier2",
+      "node": "local-node",
+      "gpu": "GPU0"
+    },
+    {
+      "id": "gpu1-vision-longctx",
+      "alias": "flash-next",
+      "base_url": "http://127.0.0.1:8012/v1",
+      "metrics_url": "http://127.0.0.1:8012/metrics",
+      "default_model": "qwen38-flash-next",
+      "default_ctx": 2097152,
+      "max_slots": 8,
+      "capabilities": ["reasoning", "coding", "vision", "long_ctx", "orchestrate", "tools"],
+      "valid_efforts": ["off", "low", "medium", "xhigh"],
+      "tier": "tier3",
+      "node": "local-node",
+      "gpu": "GPU1"
+    },
+    {
+      "id": "gpu2-worker",
+      "alias": "gpu2-worker",
+      "base_url": "http://127.0.0.1:8016/v1",
+      "metrics_url": "http://127.0.0.1:8016/metrics",
+      "default_model": "qwen4-35b-a3b",
+      "default_ctx": 1048576,
+      "max_slots": 32,
+      "capabilities": ["reasoning", "coding", "fast_scout", "tools"],
+      "valid_efforts": ["off", "low", "high", "xhigh"],
+      "tier": "tier2",
+      "node": "local-node",
+      "gpu": "GPU2",
+      "optional": true
+    },
+    {
+      "id": "gpu3-worker",
+      "alias": "gpu3-worker",
+      "base_url": "http://127.0.0.1:8018/v1",
+      "metrics_url": "http://127.0.0.1:8018/metrics",
+      "default_model": "qwen4-35b-a3b",
+      "default_ctx": 1048576,
+      "max_slots": 32,
+      "capabilities": ["reasoning", "coding", "fast_scout", "tools"],
+      "valid_efforts": ["off", "low", "high", "xhigh"],
+      "tier": "tier2",
+      "node": "local-node",
+      "gpu": "GPU3",
+      "optional": true
+    }
+  ]
+}

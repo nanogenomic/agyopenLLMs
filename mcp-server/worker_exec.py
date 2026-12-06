@@ -18,9 +18,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from engines import probe_all_engines, resolve_target_model
+from engines import probe_all_engines, resolve_effort_for_alias, resolve_target_model
 
-PI_LOCAL_BIN = (Path.home() / ".local/bin/pi-local")
+PI_LOCAL_BIN = Path(str(Path.home() / ".local" / "bin" / "pi-local"))
 MAX_FANOUT_CONCURRENCY = 6
 MAX_ANSWER_CHARS = 32_000
 MAX_VERIFY_OUT_CHARS = 4_000
@@ -58,6 +58,7 @@ _SECRET_VAL_RES = [
 _FORBIDDEN_HASH_PAT = re.compile(r"(?i)(?:^|/)(?:\.secrets|\.env(?:\.|$)|.*\.pem$|.*\.key$|.*credentials.*|.*token.*\.json$)")
 _PATH_TOKEN_RE = re.compile(r"(?:(?:/[A-Za-z0-9._+-]+)+(?:\.[A-Za-z0-9_-]+)?)")
 _THINK_BLOCK_RE = re.compile(r"^\s*(?:<think>.*?</think>\s*|</think>\s*)+", re.S)
+_XML_TOOL_LEAK_RE = re.compile(r"(?:</?(?:parameter|invoke|function_calls)\b[^>]*>\s*)+", re.I)
 
 
 def _utc_now() -> str:
@@ -83,7 +84,226 @@ def _clean_assistant_text(raw: str) -> str:
         if after:
             cleaned = after
     cleaned = _THINK_BLOCK_RE.sub("", cleaned).strip()
+    cleaned = _XML_TOOL_LEAK_RE.sub(" ", cleaned).strip()
     return redact_secrets(cleaned)
+
+
+def _compact_tool_hint(tool_name: str, args: Any) -> str:
+    name = str(tool_name or "tool")
+    if not isinstance(args, dict) or not args:
+        return name
+    bits: List[str] = []
+    for k in ("path", "pattern", "command", "query", "file"):
+        if k in args and args[k] is not None:
+            v = redact_secrets(str(args[k]).replace("\n", " ").strip())
+            if len(v) > 60:
+                v = v[:57] + "..."
+            bits.append(f"{k}={v}")
+            if len(bits) >= 2:
+                break
+    return f"{name}({', '.join(bits)})" if bits else name
+
+
+class PiEventTracker:
+    """Incremental JSONL event accumulator for pi/omp `--mode json` streams."""
+
+    def __init__(self) -> None:
+        self.turns = 0
+        self.tool_calls: List[str] = []
+        self.tool_calls_total = 0
+        self.active_tools: Dict[str, str] = {}
+        self.last_tool: str = ""
+        self.last_tool_error: str = ""
+        self.final_answer: str = ""
+        self.last_thinking: str = ""
+        self.in_flight_text: List[str] = []
+        self.in_flight_thinking: List[str] = []
+        self.usage: Dict[str, Any] = {}
+        self.stop_reason: str = ""
+        self.upstream_error: str = ""
+        self.raw_non_json: List[str] = []
+
+    def feed_line(self, raw_line: str) -> Optional[str]:
+        line = (raw_line or "").strip()
+        if not line:
+            return None
+        if not line.startswith("{"):
+            if len(self.raw_non_json) < 100:
+                self.raw_non_json.append(line)
+            return None
+        try:
+            ev = json.loads(line)
+        except Exception:
+            return None
+
+        etype = ev.get("type")
+        if etype == "turn_end":
+            self.turns += 1
+        elif etype == "tool_execution_start":
+            tname = str(ev.get("toolName") or ev.get("name") or "")
+            if tname:
+                self.tool_calls.append(tname)
+                self.tool_calls_total += 1
+                hint = _compact_tool_hint(tname, ev.get("args"))
+                self.last_tool = hint
+                tc_id = str(ev.get("toolCallId") or f"idx-{self.tool_calls_total}")
+                self.active_tools[tc_id] = hint
+        elif etype == "tool_execution_end":
+            tname = str(ev.get("toolName") or ev.get("name") or "")
+            tc_id = str(ev.get("toolCallId") or "")
+            if tc_id and tc_id in self.active_tools:
+                self.active_tools.pop(tc_id, None)
+            elif tname and self.active_tools:
+                for k, v in list(self.active_tools.items()):
+                    if v == tname or v.startswith(f"{tname}("):
+                        self.active_tools.pop(k, None)
+                        break
+            if ev.get("isError"):
+                res = ev.get("result")
+                err_snippet = ""
+                if isinstance(res, dict):
+                    for blk in res.get("content") or []:
+                        if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                            err_snippet = blk["text"].strip()
+                            break
+                if not err_snippet and res is not None:
+                    err_snippet = str(res)
+                self.last_tool_error = redact_secrets(err_snippet.replace("\n", " "))[:240]
+        elif etype == "message_update":
+            ame = ev.get("assistantMessageEvent")
+            if isinstance(ame, dict):
+                am_type = ame.get("type")
+                delta = ame.get("delta")
+                if isinstance(delta, str) and delta:
+                    if am_type == "text_delta" and sum(len(x) for x in self.in_flight_text) < 32_000:
+                        self.in_flight_text.append(delta)
+                    elif am_type == "thinking_delta" and sum(len(x) for x in self.in_flight_thinking) < 8_000:
+                        self.in_flight_thinking.append(delta)
+        elif etype in ("message_end", "agent_end"):
+            msgs = [ev.get("message") or {}] if etype == "message_end" else list(reversed(ev.get("messages") or []))
+            for msg in msgs:
+                if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                    continue
+                txt = _extract_pi_assistant_text(msg)
+                cleaned_txt = _clean_assistant_text(txt)
+                if cleaned_txt:
+                    self.final_answer = txt
+                content = msg.get("content")
+                if isinstance(content, list):
+                    thk_parts = [
+                        str(blk.get("thinking") or "")
+                        for blk in content
+                        if isinstance(blk, dict) and blk.get("type") == "thinking" and blk.get("thinking")
+                    ]
+                    if thk_parts:
+                        self.last_thinking = "\n".join(thk_parts)
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type") in ("toolCall", "tool_use") and blk.get("name"):
+                            bname = str(blk["name"])
+                            if bname not in self.tool_calls:
+                                self.tool_calls.append(bname)
+                if isinstance(msg.get("usage"), dict):
+                    self.usage = msg["usage"]
+                if msg.get("stopReason"):
+                    self.stop_reason = str(msg["stopReason"])
+                if msg.get("errorMessage"):
+                    self.upstream_error = str(msg["errorMessage"])
+                if etype == "message_end":
+                    self.in_flight_text.clear()
+                    self.in_flight_thinking.clear()
+                break
+        return str(etype) if etype else None
+
+    def finalize(self, answer_limit: int = MAX_ANSWER_CHARS) -> Dict[str, Any]:
+        cleaned = _clean_assistant_text(self.final_answer)
+        in_flight_txt = _clean_assistant_text("".join(self.in_flight_text))
+        if not cleaned and in_flight_txt:
+            cleaned = in_flight_txt
+        if not cleaned and self.raw_non_json:
+            cleaned = _clean_assistant_text("\n".join(self.raw_non_json))
+
+        thinking_src = self.last_thinking or "".join(self.in_flight_thinking)
+        thinking_tail = redact_secrets(thinking_src.strip())[-350:] if thinking_src.strip() else ""
+
+        seen_tc: set[str] = set()
+        uniq_tc: List[str] = []
+        for tc in self.tool_calls:
+            if tc not in seen_tc:
+                seen_tc.add(tc)
+                uniq_tc.append(tc)
+
+        active_list = list(self.active_tools.values())
+        active_tool = active_list[-1] if active_list else ""
+        has_stream = bool(self.in_flight_text or self.in_flight_thinking)
+        partial_progress = {
+            "turns_completed": self.turns,
+            "tool_calls_count": self.tool_calls_total,
+            "unique_tools": uniq_tc[:20],
+            "active_tool": active_tool or None,
+            "last_tool": self.last_tool or None,
+            "last_tool_error": self.last_tool_error or None,
+            "last_stop_reason": self.stop_reason or None,
+            "last_text_tail": cleaned[-500:] if cleaned else None,
+            "last_thinking_tail": thinking_tail or None,
+            "has_in_flight_stream": has_stream,
+        }
+        return {
+            "answer": cleaned[:answer_limit],
+            "turns": self.turns or (1 if cleaned else 0),
+            "tool_calls": uniq_tc[:50],
+            "tool_calls_total": self.tool_calls_total,
+            "usage": {
+                k: self.usage.get(k)
+                for k in ("input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens")
+                if k in self.usage
+            },
+            "stop_reason": self.stop_reason,
+            "upstream_error": self.upstream_error,
+            "partial_progress": partial_progress,
+        }
+
+
+def classify_timeout_reason(timeout_s: int, partial: Optional[Dict[str, Any]]) -> str:
+    """Produce a concrete, non-empty diagnostic reason for a timeout."""
+    p = partial or {}
+    turns = int(p.get("turns_completed") or 0)
+    tc_count = int(p.get("tool_calls_count") or 0)
+    active_tool = str(p.get("active_tool") or "").strip()
+    last_tool = str(p.get("last_tool") or "").strip()
+    has_stream = bool(p.get("has_in_flight_stream"))
+
+    if active_tool:
+        code = f"in_flight_tool:{active_tool}"
+    elif turns == 0 and tc_count == 0 and not has_stream:
+        code = "startup_or_queue_wait"
+    elif turns >= 12 or tc_count >= 12:
+        code = "turn_loop_exhausted"
+    elif has_stream:
+        code = "in_flight_generation"
+    else:
+        code = "wall_clock_timeout"
+
+    return (
+        f"{code}: exceeded timeout_s={timeout_s} after {turns} turns, "
+        f"{tc_count} tool calls (active={active_tool or 'none'}, last={last_tool or 'none'})"
+    )
+
+
+def format_partial_progress_summary(partial: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(partial, dict):
+        return ""
+    bits = [
+        f"turns={partial.get('turns_completed', 0)}",
+        f"tools={partial.get('tool_calls_count', 0)}",
+    ]
+    if partial.get("active_tool"):
+        bits.append(f"active={partial['active_tool']}")
+    elif partial.get("last_tool"):
+        bits.append(f"last={partial['last_tool']}")
+    tail = (partial.get("last_text_tail") or partial.get("last_thinking_tail") or "").replace("\n", " ").strip()
+    if tail:
+        bits.append(f"snippet={tail[:140]}")
+    return "; ".join(bits)
 
 
 def _sanitized_worker_env(readonly: bool) -> Dict[str, str]:
@@ -271,27 +491,31 @@ async def _run_pi_backend(
     readonly: bool,
     timeout_s: int,
     max_turns: int,
+    role: str = "implementer",
+    effort: str = "auto",
 ) -> Dict[str, Any]:
     if not PI_LOCAL_BIN.is_file() or not os.access(PI_LOCAL_BIN, os.X_OK):
         return {
             "status": "ERROR",
             "backend": "pi",
+            "exit_code": -1,
+            "stop_reason": "binary_missing",
+            "elapsed_s": 0.0,
             "answer": "",
+            "stderr_tail": "",
             "error": f"pi-local executable not found at {PI_LOCAL_BIN}",
+            "timeout_reason": None,
+            "partial_progress": None,
             "turns": 0,
             "tool_calls": [],
             "usage": {},
         }
 
-    alias_effort = {
-        "flash-next": "medium",
-        "qwen4": "high",
-        
-        "lfm3": "off",
-        "lfm3-vl": "off",
-        "cascade": "high",
-    }
-    effort = alias_effort.get(resolved.get("resolved_alias", ""), "high")
+    eff = resolve_effort_for_alias(
+        str(resolved.get("resolved_alias") or ""),
+        role=role,
+        requested_effort=effort,
+    )
 
     cmd = [
         str(PI_LOCAL_BIN),
@@ -299,7 +523,7 @@ async def _run_pi_backend(
         "--model",
         resolved["pi_model_arg"],
         "--effort",
-        effort,
+        eff,
         "--cwd",
         str(work_dir),
         "--no-extensions",
@@ -333,13 +557,7 @@ async def _run_pi_backend(
         limit=8 * 1024 * 1024,
     )
 
-    turns = 0
-    tool_calls: List[str] = []
-    final_answer = ""
-    usage: Dict[str, Any] = {}
-    stop_reason = ""
-    upstream_error = ""
-    raw_non_json: List[str] = []
+    tracker = PiEventTracker()
     forced_status: Optional[str] = None
     stderr_chunks: List[bytes] = []
 
@@ -355,60 +573,17 @@ async def _run_pi_backend(
     stderr_task = asyncio.create_task(_drain_stderr())
 
     async def _read_stdout_events() -> None:
-        nonlocal turns, final_answer, usage, stop_reason, upstream_error, forced_status
+        nonlocal forced_status
         assert proc.stdout is not None
         while True:
             line_b = await proc.stdout.readline()
             if not line_b:
                 break
-            line = line_b.decode("utf-8", "replace").strip()
-            if not line:
-                continue
-            if not line.startswith("{"):
-                if len(raw_non_json) < 100:
-                    raw_non_json.append(line)
-                continue
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            etype = ev.get("type")
-            if etype == "turn_end":
-                turns += 1
-                if turns >= max_turns:
-                    forced_status = "TURN_CAP"
-                    await _terminate_proc_group(proc)
-                    break
-            elif etype == "tool_execution_start":
-                tname = ev.get("toolName") or ev.get("name")
-                if tname:
-                    tool_calls.append(str(tname))
-            elif etype == "message_end":
-                msg = ev.get("message") or {}
-                if msg.get("role") == "assistant":
-                    txt = _extract_pi_assistant_text(msg)
-                    if txt.strip():
-                        final_answer = txt
-                    if isinstance(msg.get("usage"), dict):
-                        usage = msg["usage"]
-                    if msg.get("stopReason"):
-                        stop_reason = str(msg["stopReason"])
-                    if msg.get("errorMessage"):
-                        upstream_error = str(msg["errorMessage"])
-            elif etype == "agent_end":
-                msgs = ev.get("messages") or []
-                for msg in reversed(msgs):
-                    if isinstance(msg, dict) and msg.get("role") == "assistant":
-                        txt = _extract_pi_assistant_text(msg)
-                        if txt.strip():
-                            final_answer = txt
-                        if isinstance(msg.get("usage"), dict):
-                            usage = msg["usage"]
-                        if msg.get("stopReason"):
-                            stop_reason = str(msg["stopReason"])
-                        if msg.get("errorMessage"):
-                            upstream_error = str(msg["errorMessage"])
-                        break
+            etype = tracker.feed_line(line_b.decode("utf-8", "replace"))
+            if etype == "turn_end" and tracker.turns >= max_turns:
+                forced_status = "TURN_CAP"
+                await _terminate_proc_group(proc)
+                break
 
     try:
         await asyncio.wait_for(_read_stdout_events(), timeout=timeout_s)
@@ -424,14 +599,14 @@ async def _run_pi_backend(
                 stderr_task.cancel()
 
     stderr_text = redact_secrets(b"".join(stderr_chunks).decode("utf-8", "replace")).strip()
-    cleaned_answer = _clean_assistant_text(final_answer)
-    if not cleaned_answer and raw_non_json:
-        cleaned_answer = _clean_assistant_text("\n".join(raw_non_json))
+    parsed = tracker.finalize(answer_limit=MAX_ANSWER_CHARS)
+    cleaned_answer = parsed["answer"]
+    partial_progress = parsed["partial_progress"]
 
     rc = proc.returncode if proc.returncode is not None else -1
     if forced_status:
         status = forced_status
-    elif upstream_error or stop_reason == "error":
+    elif parsed["upstream_error"] or parsed["stop_reason"] == "error":
         status = "ERROR"
     elif rc == 0 and cleaned_answer:
         status = "DONE"
@@ -440,26 +615,35 @@ async def _run_pi_backend(
     else:
         status = "ERROR"
 
-    err_msg = None
-    if status not in ("DONE", "TURN_CAP"):
-        err_msg = redact_secrets(upstream_error or stderr_text[-800:] or f"pi exited rc={rc}")
+    timeout_reason: Optional[str] = None
+    err_msg: Optional[str] = None
+    if status == "TIMEOUT":
+        rc = 124 if rc in (-1, -15, -9, 0) else rc
+        timeout_reason = classify_timeout_reason(timeout_s, partial_progress)
+        err_msg = timeout_reason
+    elif status not in ("DONE", "TURN_CAP"):
+        err_cand = (
+            (parsed["upstream_error"] or "").strip()
+            or stderr_text[-800:].strip()
+            or (partial_progress.get("last_tool_error") or "").strip()
+        )
+        err_msg = redact_secrets(err_cand) or f"pi failed with status={status} rc={rc} stop_reason={parsed['stop_reason'] or 'unknown'}"
 
     return {
         "status": status,
         "backend": "pi",
         "exit_code": rc,
-        "stop_reason": stop_reason or status.lower(),
+        "stop_reason": parsed["stop_reason"] or status.lower(),
         "elapsed_s": round(time.perf_counter() - t0, 2),
-        "turns": turns or (1 if cleaned_answer else 0),
-        "tool_calls": tool_calls[:50],
-        "usage": {
-            k: usage.get(k)
-            for k in ("input", "output", "cacheRead", "cacheWrite", "reasoning", "totalTokens")
-            if k in usage
-        },
-        "answer": cleaned_answer[:MAX_ANSWER_CHARS],
+        "turns": parsed["turns"],
+        "tool_calls": parsed["tool_calls"],
+        "usage": parsed["usage"],
+        "answer": cleaned_answer,
         "stderr_tail": stderr_text[-1500:] if stderr_text else "",
         "error": err_msg,
+        "timeout_reason": timeout_reason,
+        "partial_progress": partial_progress if status != "DONE" else None,
+        "effort": eff,
     }
 
 
@@ -550,6 +734,7 @@ async def _run_agy_sdk_backend(
             "error": None if cleaned else "agy-sdk returned empty assistant text",
         }
     except asyncio.TimeoutError:
+        to_reason = f"wall_clock_timeout: agy-sdk exceeded timeout_s={timeout_s} with 0 turns"
         return {
             "status": "TIMEOUT",
             "backend": "agy-sdk",
@@ -561,7 +746,9 @@ async def _run_agy_sdk_backend(
             "usage": {},
             "answer": "",
             "stderr_tail": "",
-            "error": f"agy-sdk exceeded timeout_s={timeout_s}",
+            "error": to_reason,
+            "timeout_reason": to_reason,
+            "partial_progress": {"turns_completed": 0, "tool_calls_count": 0, "unique_tools": [], "active_tool": None, "last_tool": None},
         }
     except Exception as exc:
         return {
@@ -576,6 +763,8 @@ async def _run_agy_sdk_backend(
             "answer": "",
             "stderr_tail": "",
             "error": f"agy-sdk error: {type(exc).__name__}: {redact_secrets(str(exc))[:600]}",
+            "timeout_reason": None,
+            "partial_progress": None,
         }
 
 
@@ -589,8 +778,10 @@ async def run_local_agent(
     timeout_s: int = 240,
     max_turns: int = 25,
     probe_snapshot: Optional[Dict[str, Any]] = None,
+    role: str = "implementer",
+    effort: str = "auto",
 ) -> Dict[str, Any]:
-    """Execute one autonomous local worker task on local serving endpoints ($0 cloud quota)."""
+    """Execute one autonomous local worker task on Zeta/Delta ($0 cloud quota)."""
     task_s = (task or "").strip()
     if not task_s:
         return {"status": "ERROR", "error": "task must be a non-empty string", "timestamp_utc": _utc_now()}
@@ -635,6 +826,8 @@ async def run_local_agent(
             readonly=bool(readonly),
             timeout_s=timeout_clamped,
             max_turns=turns_clamped,
+            role=role,
+            effort=effort,
         )
     elif backend_norm == "agy-sdk":
         res = await _run_agy_sdk_backend(
@@ -685,6 +878,8 @@ async def run_local_agent(
         "answer": res["answer"],
         "stderr_tail": res["stderr_tail"],
         "error": res["error"],
+        "timeout_reason": res.get("timeout_reason"),
+        "partial_progress": res.get("partial_progress"),
         "file_sha16s": file_sha16s,
     }
     if verify_info is not None:
@@ -731,6 +926,8 @@ async def run_local_fanout(
                 timeout_s=int(item.get("timeout_s") or default_timeout),
                 max_turns=int(item.get("max_turns") or 25),
                 probe_snapshot=shared_snap,
+                role=str(item.get("role") or "implementer"),
+                effort=str(item.get("effort") or "auto"),
             )
             return {"id": tid, **receipt}
 

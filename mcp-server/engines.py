@@ -2,12 +2,13 @@
 # Copyright (c) 2026 Contributors. Licensed under the Apache-2.0 License.
 """Live 1s parallel engine discovery, Prometheus metrics parser, and active pi worker probe.
 
-Configurable local / LAN SGLang & router endpoints (defaults to 127.0.0.1):
-  - SWARM_SECONDARY_URL (default http://127.0.0.1:8012/v1) : qwen38-flash-next (2M + Vision)
-  - SWARM_PRIMARY_URL   (default http://127.0.0.1:8014/v1) : qwen4-35b-a3b (DFlash2 B=8, 1M)
-  - SWARM_TIER1_URL     (default http://127.0.0.1:8108/v1) : LFM3-1.7B (256K)
-  - SWARM_ROUTER_URL    (default http://127.0.0.1:8000/v1) : lfm3-vl Vision Router (:8118)
-  - SWARM_CASCADE_URL   (default http://127.0.0.1:8020/v1) : optional 3-tier cascade proxy
+Strictly local LAN / loopback endpoints only (zero external egress):
+  - Zeta GPU2 :8012  qwen38-flash-next (SGLang, 2M ctx)
+  - Zeta GPU1 :8014  qwen4-35b-a3b     (SGLang DFlash2 B=8, 1M ctx)
+  - Zeta GPU1 :8015  qwen4-35b-a3b     (retired/optional legacy qwengine-serve)
+  - Delta     :8108->:8113 LFM3-1.7B   (SGLang, 256K ctx)
+  - Delta     :8118  lfm3-vl           (via Delta Router :8000 / direct :8118, 64K ctx)
+  - Alpha     :8020  local-cascade-proxy (optional 3-tier E-Means 64 proxy)
 """
 from __future__ import annotations
 
@@ -21,107 +22,114 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from fleet_scheduler import (
+    compute_fleet_concurrency_budget,
+    detect_task_requirements,
+    enrich_card_spec,
+    load_extra_card_specs,
+    select_fleet_card,
+)
 from router import route_prompt
 
 ALLOWED_LAN_HOSTS = {"127.0.0.1", "localhost"} | {h.strip() for h in os.environ.get("SWARM_ALLOWED_HOSTS", "").split(",") if h.strip()}
 
 ENGINE_SPECS: List[Dict[str, Any]] = [
     {
-        "id": "gpu2-8012",
+        "id": "zeta-8012",
         "alias": "flash-next",
-        "pi_provider": "gpu2",
+        "pi_provider": "zeta-gpu2",
         "tier": "tier3",
         "role": "Heavy Specialist / 2M YaRN + Vision",
-        "host": os.environ.get("SWARM_HOST", "127.0.0.1"),
+        "host": "127.0.0.1",
         "port": 8012,
-        "display_endpoint": os.environ.get("SWARM_SECONDARY_LABEL", "127.0.0.1:8012"),
+        "display_endpoint": "127.0.0.1:8012",
         "base_url": os.environ.get("SWARM_SECONDARY_URL", "http://127.0.0.1:8012/v1"),
         "metrics_url": os.environ.get("SWARM_SECONDARY_URL", "http://127.0.0.1:8012/v1").removesuffix("/v1") + "/metrics",
         "default_model": "qwen38-flash-next",
         "default_ctx": 2097152,
-        "node": "Local-Host",
+        "node": "Zeta",
         "gpu": "GPU2 RTX PRO 6000",
         "engine_hint": "sglang",
         "optional": False,
     },
     {
-        "id": "gpu1-8014",
+        "id": "zeta-8014",
         "alias": "qwen4",
-        "pi_provider": "gpu1",
+        "pi_provider": "zeta-gpu1",
         "tier": "tier2",
         "role": "Mid-Tier Fast MoE / 1M SGLang DFlash2 B=8",
-        "host": os.environ.get("SWARM_HOST", "127.0.0.1"),
+        "host": "127.0.0.1",
         "port": 8014,
-        "display_endpoint": os.environ.get("SWARM_PRIMARY_LABEL", "127.0.0.1:8014"),
+        "display_endpoint": "127.0.0.1:8014",
         "base_url": os.environ.get("SWARM_PRIMARY_URL", "http://127.0.0.1:8014/v1"),
         "metrics_url": os.environ.get("SWARM_PRIMARY_URL", "http://127.0.0.1:8014/v1").removesuffix("/v1") + "/metrics",
         "default_model": "qwen4-35b-a3b",
         "default_ctx": 1048576,
-        "node": "Local-Host",
+        "node": "Zeta",
         "gpu": "GPU1 RTX PRO 6000",
         "engine_hint": "sglang",
         "optional": False,
     },
     {
-        "id": "tier1-8113",
+        "id": "delta-8113",
         "alias": "lfm3",
         "pi_provider": "lfm3",
         "tier": "tier1",
         "role": "Fast Routine Tier-1 / LFM3-1.7B",
         "host": "127.0.0.1",
         "port": 8108,
-        "display_endpoint": "127.0.0.1:8108",
+        "display_endpoint": "127.0.0.1:8108 -> Delta :8113",
         "base_url": os.environ.get("SWARM_TIER1_URL", "http://127.0.0.1:8108/v1"),
-        "fallback_base_url": os.environ.get("SWARM_TIER1_FALLBACK_URL", "http://127.0.0.1:8113/v1"),
-        "metrics_url": os.environ.get("SWARM_TIER1_URL", "http://127.0.0.1:8108/v1").removesuffix("/v1") + "/metrics",
+        "fallback_base_url": "http://127.0.0.1:8113/v1",
+        "metrics_url": "http://127.0.0.1:8108/metrics",
         "default_model": "LFM3-1.7B",
         "default_ctx": 262144,
-        "node": "Local-Router",
+        "node": "Delta",
         "gpu": "GPU2 RTX PRO 4000",
         "engine_hint": "sglang",
         "optional": False,
     },
     {
-        "id": "vision-8118",
+        "id": "delta-8118",
         "alias": "lfm3-vl",
         "pi_provider": "router",
         "tier": "vision",
         "role": "Vision Specialist / lfm3-vl (:8118 via :8000)",
-        "host": os.environ.get("SWARM_HOST", "127.0.0.1"),
+        "host": "127.0.0.1",
         "port": 8118,
-        "display_endpoint": "127.0.0.1:8000 -> :8118",
+        "display_endpoint": "Delta :8000 -> :8118",
         "base_url": os.environ.get("SWARM_ROUTER_URL", "http://127.0.0.1:8000/v1"),
         "direct_probe_urls": [
             "http://127.0.0.1:8118/v1/models",
             "http://127.0.0.1:8118/v1/models",
         ],
-        "router_models_url": os.environ.get("SWARM_ROUTER_URL", "http://127.0.0.1:8000/v1") + "/models",
+        "router_models_url": "http://127.0.0.1:8000/v1/models",
         "metrics_url": None,
         "default_model": "lfm3-vl",
         "default_ctx": 65536,
-        "node": "Local-Router",
-        "gpu": "Local Vision Router :8000 -> :8118",
+        "node": "Delta",
+        "gpu": "Delta Router :8000 -> :8118",
         "engine_hint": "router-vl",
         "optional": False,
     },
     {
-        "id": "cascade-8020",
+        "id": "alpha-8020",
         "alias": "cascade",
         "pi_provider": "cascade",
         "tier": "cascade",
-        "role": "Optional 3-Tier Heuristic Cascade Proxy",
+        "role": "Optional 3-Tier E-Means 64 Cascade Proxy",
         "host": "127.0.0.1",
         "port": 8020,
         "display_endpoint": "127.0.0.1:8020",
         "base_url": os.environ.get("SWARM_CASCADE_URL", "http://127.0.0.1:8020/v1"),
-        "metrics_url": os.environ.get("SWARM_CASCADE_URL", "http://127.0.0.1:8020/v1").removesuffix("/v1") + "/metrics",
-        "health_url": os.environ.get("SWARM_CASCADE_URL", "http://127.0.0.1:8020/v1").removesuffix("/v1") + "/health",
-        "default_model": "local-cascade",
+        "metrics_url": "http://127.0.0.1:8020/metrics",
+        "health_url": "http://127.0.0.1:8020/health",
+        "default_model": "local-cascade-emeans64",
         "default_ctx": 2097152,
-        "node": "Local-Host",
-        "gpu": "CPU Cascade Proxy",
+        "node": "Alpha",
+        "gpu": "CPU E-Means 64 Proxy",
         "engine_hint": "cascade-proxy",
         "optional": True,
     },
@@ -132,38 +140,102 @@ ALIAS_MAP: Dict[str, str] = {
     "flashnext": "flash-next",
     "qwen38": "flash-next",
     "qwen38-flash-next": "flash-next",
-    "gpu2": "flash-next",
+    "zeta-gpu2": "flash-next",
     "tier3": "flash-next",
     "qwen4": "qwen4",
     "qwen4-sglang": "qwen4",
     "qwen4-35b-a3b": "qwen4",
-    "gpu1": "qwen4",
+    "zeta-gpu1": "qwen4",
     "tier2": "qwen4",
-    "qwen4-alt": "qwen4",
-    
-    
+    "qwen4-qwengine": "qwen4",
+    "qwengine": "qwen4",
+    "zeta-qwengine": "qwen4",
     "lfm3": "lfm3",
     "lfm3-1.7b": "lfm3",
     "tier1": "lfm3",
     "lfm3-vl": "lfm3-vl",
     "vision": "lfm3-vl",
     "cascade": "cascade",
-    "local-cascade": "cascade",
+    "local-cascade-emeans64": "cascade",
 }
 
 FAILOVER_LADDERS: Dict[str, List[str]] = {
     "lfm3": ["lfm3", "qwen4", "flash-next"],
     "qwen4": ["qwen4", "flash-next", "lfm3"],
-    
+    "qwen4-qwengine": ["qwen4", "flash-next", "lfm3"],
     "flash-next": ["flash-next", "qwen4", "lfm3"],
     "lfm3-vl": ["lfm3-vl", "flash-next"],
     "auto": ["qwen4", "flash-next", "lfm3"],
 }
 
 _VISION_OR_LONG_CTX_RE = re.compile(
-    r"(?:512k|1m\b|2m\b|yarn|vision|screenshot|\.(?:png|jpe?g|webp|gif|pdf)\b|see-image|multimodal)",
+    r"(?:\bsee-image\b|\bmultimodal\b|\bvisual\s+(?:audit|inspect|check|review|qa)\b|"
+    r"\b(?:inspect|read|describe|view|analyze|audit)\s+(?:the\s+)?(?:screenshot|image|chart|figure|plot|diagram|photo|pdf)\b|"
+    r"\b(?:>\s*512k|2m\s+(?:context|tokens?|yarn)|full\s+2m|ultra[- ]long\s+context)\b|"
+    r"(?:/[\w./-]+\.(?:png|jpe?g|webp|gif|pdf)\b))",
     re.I,
 )
+
+def get_all_engine_specs() -> List[Dict[str, Any]]:
+    """Return built-in cards plus any dynamically configured N-card fleet endpoints."""
+    base = [enrich_card_spec(s) for s in ENGINE_SPECS]
+    seen_ids = {s["id"] for s in base}
+    for extra in load_extra_card_specs():
+        if extra["id"] not in seen_ids:
+            seen_ids.add(extra["id"])
+            base.append(extra)
+    return base
+
+FAST_SCOUT_ROLES = frozenset({"explorer", "researcher"})
+VALID_EFFORTS_BY_ALIAS: Dict[str, Tuple[str, ...]] = {
+    "qwen4": ("off", "low", "high", "xhigh"),
+    "qwen4-qwengine": ("off", "low", "high", "xhigh"),
+    "flash-next": ("off", "low", "medium", "xhigh"),
+    "lfm3": ("off",),
+    "lfm3-vl": ("off",),
+    "cascade": ("off", "low", "medium", "high"),
+}
+
+
+def resolve_effort_for_alias(
+    alias: str,
+    role: str = "implementer",
+    requested_effort: str = "auto",
+) -> str:
+    """Resolve thinking effort obeying per-engine constraints and role discipline.
+
+    - :8014 qwen4 accepts off|low|high|xhigh (never medium)
+    - :8012 flash-next accepts off|low|medium|xhigh (never high)
+    - explorer/researcher default to fast-scout `low`; orchestrator/verifier/implementer default to `high` (or `medium` on flash-next).
+    """
+    alias_norm = (alias or "qwen4").strip().lower()
+    role_norm = (role or "implementer").strip().lower()
+    req = (requested_effort or "auto").strip().lower()
+    req_norm = {"minimal": "low", "max": "xhigh", "none": "off"}.get(req, req)
+
+    if alias_norm in ("lfm3", "lfm3-vl"):
+        default_eff = "off"
+    elif role_norm in FAST_SCOUT_ROLES:
+        default_eff = "low"
+    elif alias_norm == "flash-next":
+        default_eff = "medium"
+    else:
+        default_eff = "high"
+
+    if req_norm in ("", "auto"):
+        return default_eff
+
+    if alias_norm in ("qwen4", "qwen4-qwengine") and req_norm == "medium":
+        return "low" if role_norm in FAST_SCOUT_ROLES else "high"
+    if alias_norm == "flash-next" and req_norm == "high":
+        return "medium"
+
+    allowed = VALID_EFFORTS_BY_ALIAS.get(alias_norm)
+    if allowed is not None:
+        return req_norm if req_norm in allowed else default_eff
+    if req_norm in ("off", "low", "medium", "high", "xhigh"):
+        return req_norm
+    return default_eff
 
 _PROM_RE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|NaN|Inf|-Inf)$')
 _LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="([^"]*)"')
@@ -205,7 +277,7 @@ def _http_get_text(url: str, timeout: float = 1.0, max_bytes: int = 262144) -> T
 
 
 def parse_prometheus_metrics(text: str) -> Dict[str, Any]:
-    """Extract key live serving metrics from SGLang Prometheus metrics text."""
+    """Extract key live serving metrics from SGLang / qwengine Prometheus text."""
     if not text:
         return {}
     # Check if JSON metrics (e.g., local-cascade-proxy :8020)
@@ -294,7 +366,7 @@ def parse_prometheus_metrics(text: str) -> Dict[str, Any]:
 
 
 def _probe_lfm3_vl(spec: Dict[str, Any], timeout: float) -> Dict[str, Any]:
-    """Probe local lfm3-vl via router :8000 (and direct :8118 fallback)."""
+    """Probe Delta :8118 lfm3-vl via Delta Router :8000 (and direct :8118 fallback)."""
     t0 = time.perf_counter()
     # First check Delta Router :8000 /v1/models (which embeds live health for port 8118 lfm3-vl)
     body, err, ms = _http_get_text(spec["router_models_url"], timeout=timeout)
@@ -313,7 +385,7 @@ def _probe_lfm3_vl(spec: Dict[str, Any], timeout: float) -> Dict[str, Any]:
                     "status": "up" if is_up else "down",
                     "models": ["lfm3-vl"] if is_up else [],
                     "primary_model": "lfm3-vl",
-                    "engine": "local-router->sglang",
+                    "engine": "delta-router->sglang",
                     "max_model_len": ctx,
                     "ctx_human": fmt_ctx(ctx),
                     "probe_ms": round(h_ms, 2),
@@ -372,7 +444,7 @@ def _probe_single_engine(spec: Dict[str, Any], timeout: float = 1.0) -> Dict[str
     body, err, ms = _http_get_text(models_url, timeout=timeout)
     active_base = spec["base_url"]
 
-    # Optional fallback direct URL (e.g., fallback URL if tunnel is offline)
+    # Optional fallback direct URL (e.g., Delta :8113 if :8108 tunnel is down)
     if not body and spec.get("fallback_base_url"):
         fbody, ferr, fms = _http_get_text(f"{spec['fallback_base_url']}/models", timeout=min(timeout, 0.5))
         if fbody:
@@ -405,21 +477,26 @@ def _probe_single_engine(spec: Dict[str, Any], timeout: float = 1.0) -> Dict[str
             metrics = parse_prometheus_metrics(mbody)
 
     ctx_val = max_len or metrics.get("context_len") or spec["default_ctx"]
+    enriched = enrich_card_spec(spec)
     return {
-        "id": spec["id"],
-        "alias": spec["alias"],
-        "pi_provider": spec["pi_provider"],
-        "tier": spec["tier"],
-        "role": spec["role"],
-        "node": spec["node"],
-        "gpu": spec["gpu"],
-        "display_endpoint": spec["display_endpoint"],
+        "id": enriched["id"],
+        "card_id": enriched["card_id"],
+        "alias": enriched["alias"],
+        "pi_provider": enriched["pi_provider"],
+        "tier": enriched["tier"],
+        "role": enriched["role"],
+        "node": enriched["node"],
+        "gpu": enriched["gpu"],
+        "display_endpoint": enriched["display_endpoint"],
         "base_url": active_base,
-        "optional": spec["optional"],
+        "optional": enriched["optional"],
+        "max_slots": enriched["max_slots"],
+        "capabilities": enriched["capabilities"],
+        "valid_efforts": enriched.get("valid_efforts"),
         "up": up,
-        "status": "up" if up else ("optional_offline" if spec["optional"] else "down"),
+        "status": "up" if up else ("optional_offline" if enriched["optional"] else "down"),
         "models": models,
-        "primary_model": models[0] if models else spec["default_model"],
+        "primary_model": models[0] if models else enriched["default_model"],
         "engine": engine_owned,
         "max_model_len": int(ctx_val) if ctx_val else None,
         "ctx_human": fmt_ctx(int(ctx_val)) if ctx_val else "-",
@@ -506,12 +583,13 @@ def list_active_pi_workers(limit: int = 24) -> List[Dict[str, Any]]:
 
 
 def probe_all_engines(timeout: float = 1.0, include_workers: bool = True) -> Dict[str, Any]:
-    """Parallel 1s probe across all local serving engines."""
+    """Parallel 1s probe across all configured local/LAN N-card serving engines."""
     t0 = time.perf_counter()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ENGINE_SPECS) + 1) as ex:
-        fut_engines = [ex.submit(_probe_single_engine, spec, timeout) for spec in ENGINE_SPECS]
+    specs = get_all_engine_specs()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs) + 1) as ex:
+        fut_engines = [ex.submit(_probe_single_engine, spec, timeout) for spec in specs]
         fut_workers = ex.submit(list_active_pi_workers) if include_workers else None
-        engines = [f.result() for f in fut_engines]
+        engines = [enrich_card_spec(f.result()) for f in fut_engines]
         workers = fut_workers.result() if fut_workers else []
 
     up_required = sum(1 for e in engines if e["up"] and not e["optional"])
@@ -527,6 +605,7 @@ def probe_all_engines(timeout: float = 1.0, include_workers: bool = True) -> Dic
     total_queued_reqs = sum(
         int((e.get("metrics") or {}).get("queued_reqs") or 0) for e in engines if e["up"]
     )
+    fleet_budget = compute_fleet_concurrency_budget(engines)
 
     return {
         "timestamp_utc": _utc_now(),
@@ -540,7 +619,12 @@ def probe_all_engines(timeout: float = 1.0, include_workers: bool = True) -> Dic
             "running_reqs": total_running_reqs,
             "queued_reqs": total_queued_reqs,
             "active_pi_workers": len(workers),
+            "healthy_worker_cards": fleet_budget["healthy_cards"],
+            "total_slots": fleet_budget["total_slots"],
+            "total_free_slots": fleet_budget["total_free_slots"],
+            "recommended_concurrency": fleet_budget["recommended_concurrency"],
         },
+        "fleet_budget": fleet_budget,
         "engines": engines,
         "active_pi_workers": workers,
     }
@@ -576,12 +660,22 @@ def resolve_target_model(
     model: str = "auto",
     prompt: str = "",
     snapshot: Optional[Dict[str, Any]] = None,
+    *,
+    allow_failover: bool = True,
+    role: str = "implementer",
+    mode: str = "single",
+    topology: str = "qwen4_primary",
+    files: Optional[Sequence[str]] = None,
+    reserved_by_card: Optional[Dict[str, int]] = None,
+    exclude_card_ids: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
-    """Resolve model alias / auto / cascade against live endpoints with automatic failover."""
+    """Resolve model alias / auto / cascade against live N-card fleet with weighted load balancing."""
     req = (model or "auto").strip()
     low = req.lower()
     snap = snapshot or probe_all_engines(timeout=1.0, include_workers=False)
-    by_alias = {e["alias"]: e for e in snap["engines"]}
+    engines_enriched = [enrich_card_spec(e) for e in snap["engines"]]
+    by_alias = {e["alias"]: e for e in engines_enriched}
+    by_card_id = {e["card_id"]: e for e in engines_enriched}
 
     cascade_decision: Optional[Dict[str, Any]] = None
     desired_alias: str
@@ -593,26 +687,32 @@ def resolve_target_model(
         desired_alias = "auto"
     elif low in ALIAS_MAP:
         desired_alias = ALIAS_MAP[low]
+    elif low in by_alias:
+        desired_alias = low
+    elif low in by_card_id:
+        desired_alias = by_card_id[low]["alias"]
     elif "/" in req:
         prov, mid = req.split("/", 1)
-        matched = next((e for e in snap["engines"] if e["pi_provider"] == prov), None)
+        matched = next((e for e in engines_enriched if e["pi_provider"] == prov), None)
         return {
             "requested": req,
+            "card_id": matched["card_id"] if matched else prov,
             "resolved_alias": matched["alias"] if matched else prov,
             "pi_provider": prov,
             "pi_model_arg": f"{prov}/{mid}",
             "model_id": mid,
-            "base_url": matched["base_url"] if matched else os.environ.get("SWARM_SECONDARY_URL", "http://127.0.0.1:8012/v1"),
+            "base_url": matched["base_url"] if matched else "http://127.0.0.1:8012/v1",
             "up": bool(matched and matched["up"]),
             "failover_from": None,
             "cascade_decision": None,
+            "scheduler_trace": {"reason": f"explicit_provider_model:{req}"},
         }
     else:
-        # Try matching exact served model ID on live engines
-        for e in snap["engines"]:
-            if e["up"] and any(m.lower() == low for m in e["models"]):
+        for e in engines_enriched:
+            if e["up"] and any(m.lower() == low for m in (e.get("models") or [])):
                 return {
                     "requested": req,
+                    "card_id": e["card_id"],
                     "resolved_alias": e["alias"],
                     "pi_provider": e["pi_provider"],
                     "pi_model_arg": e["alias"],
@@ -621,38 +721,45 @@ def resolve_target_model(
                     "up": True,
                     "failover_from": None,
                     "cascade_decision": None,
+                    "scheduler_trace": {"reason": f"exact_model_id:{req}"},
                 }
         desired_alias = "auto"
 
-    # Load-balanced Qwen4-first routing for `auto` (40 total slots: 32 Qwen4 :8014 + 8 Flash-Next :8012):
-    # - Vision / >512K long-ctx tasks prefer `flash-next` (:8012)
-    # - Default/orchestrator/worker tasks prefer `qwen4` (:8014, DFlash2 B=8, 32 slots) while running < 24
-    # - Automatically overflow to `flash-next` (:8012) when `:8014` has >= 24 running reqs
-    ladder = FAILOVER_LADDERS.get(desired_alias, FAILOVER_LADDERS["auto"])
-    if desired_alias == "auto":
-        q4_eng = by_alias.get("qwen4") or {}
-        fn_eng = by_alias.get("flash-next") or {}
-        q4_up = bool(q4_eng.get("up"))
-        fn_up = bool(fn_eng.get("up"))
-        q4_reqs = int((q4_eng.get("metrics") or {}).get("running_reqs") or 0)
-        if _VISION_OR_LONG_CTX_RE.search(prompt or ""):
-            ladder = ["flash-next", "qwen4", "lfm3"]
-        elif q4_up and (q4_reqs < 24 or not fn_up):
-            ladder = ["qwen4", "flash-next", "lfm3"]
-        else:
-            ladder = ["flash-next", "qwen4", "lfm3"]
-
+    scheduler_trace: Dict[str, Any] = {}
     chosen: Optional[Dict[str, Any]] = None
-    for cand in ladder:
-        e = by_alias.get(cand)
-        if e and e["up"]:
-            chosen = e
-            break
+
+    if desired_alias == "auto":
+        chosen, scheduler_trace = select_fleet_card(
+            engines_enriched,
+            role=role,
+            mode=mode,
+            topology=topology,
+            task=prompt,
+            files=files,
+            requested_model="auto",
+            reserved_by_card=reserved_by_card,
+            exclude_card_ids=exclude_card_ids,
+        )
+    else:
+        if not allow_failover:
+            ladder = [desired_alias]
+        else:
+            # Prefer explicit desired_alias first, then remaining healthy cards via ladder + any extra cards
+            base_ladder = list(FAILOVER_LADDERS.get(desired_alias, [desired_alias]))
+            for e in engines_enriched:
+                if e["alias"] not in base_ladder and "proxy" not in e["capabilities"]:
+                    base_ladder.append(e["alias"])
+            ladder = base_ladder
+        for cand in ladder:
+            e = by_alias.get(cand)
+            if e and e["up"]:
+                chosen = e
+                scheduler_trace = {"reason": f"alias_ladder:{desired_alias}->{cand}"}
+                break
 
     if chosen is None:
-        # All probed engines down — return primary target honestly marked up=False
         fallback_alias = "flash-next" if desired_alias == "auto" else desired_alias
-        chosen = by_alias.get(fallback_alias) or by_alias["flash-next"]
+        chosen = by_alias.get(fallback_alias) or (by_alias.get("flash-next") or engines_enriched[0])
 
     failover_from = None
     if desired_alias != "auto" and chosen["alias"] != desired_alias:
@@ -660,12 +767,16 @@ def resolve_target_model(
 
     return {
         "requested": req,
+        "card_id": chosen["card_id"],
         "resolved_alias": chosen["alias"],
         "pi_provider": chosen["pi_provider"],
         "pi_model_arg": chosen["alias"],
         "model_id": chosen["primary_model"],
         "base_url": chosen["base_url"],
+        "max_slots": chosen["max_slots"],
+        "capabilities": chosen["capabilities"],
         "up": bool(chosen["up"]),
         "failover_from": failover_from,
         "cascade_decision": cascade_decision,
+        "scheduler_trace": scheduler_trace,
     }

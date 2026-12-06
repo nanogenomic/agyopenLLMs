@@ -91,3 +91,17 @@ Do NOT spawn additional cloud workers. Use ONLY `local-llm-swarm` MCP tools:
 - Per-job logs: `~/.local/state/local-llm-swarm-mcp/logs/<job_id>.log`
 - Persisted sessions: `~/.local/state/local-llm-swarm-mcp/sessions/`
 - Dashboard UI (`ui://local-swarm/dashboard.html`): call `local_models` or `local_subagent_status` to open the live SEP-1865 MCP App showing active/completed async jobs, role/model/effort/backend badges, elapsed timers, output previews, and inline Inspect / Cancel controls.
+
+
+---
+
+## Multi-Card Scaling & Recursive Orchestration Mode (v2)
+
+- **Execution Modes (`--mode single | orchestrate | auto`):**
+  - `mode="single"` (default for leaf roles `explorer`, `researcher`, `implementer`, `verifier`, `auditor`, `reviewer`): lean zero-bloat single-agent execution with automatic raw `<tool_call>` leak recovery + cross-card failover and `done_check` repair turns.
+  - `mode="orchestrate"` (default for `orchestrator`/`coordinator`, or via `local_swarm_orchestrate` / `local-subagent-ctl orchestrate`): launches a persistent multi-wave orchestrator (`depth < max_depth`, default `max_depth=2`, `max_children=16`, `max_waves=6`) with native `local_fleet_spawn`, `local_fleet_fanout`, `local_fleet_wait`, `local_fleet_result`, `local_fleet_send`, `local_fleet_tree`, and `local_fleet_cancel` tools so one agent spawns waves of focused subagents across **all healthy GPU cards**, reacts to child receipts, runs cross-card independent verification, and keeps going until verified completion.
+- **N-Card Fleet Scaling (`fleet_scheduler.py` + `multi_card_spread`):**
+  - Add any number of OpenAI-compatible GPU endpoints in `~/.config/local-llm-swarm/fleet.json` (`SWARM_FLEET_CONFIG` or `SWARM_EXTRA_CARDS`).
+  - Pass `--topology multi_card_spread --concurrency 0` to proportionally spread waves across all healthy cards using live Prometheus load + anti-stampede in-flight reservations (`reserved_by_card`).
+  - `verify=True` and `verifier`/`auditor`/`reviewer` child spawns automatically exclude the worker's card (`exclude_card_ids`) to run independent cross-card verification whenever >1 healthy card is online.
+  - Inspect live trees via `local_subagent_tree` / `local-subagent-ctl tree --job-id <root_id>`; `local_subagent_cancel` cascades to all descendants by default (`--no-cascade` to cancel only the target).

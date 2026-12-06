@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Contributors. Licensed under the Apache-2.0 License.
+"""Recursive Multi-Turn Orchestration & Multi-Card Subtree Manager (`orchestrator_engine.py`).
+
+Separates focused single-agent execution (`mode="single"`) from autonomous
+multi-wave orchestration (`mode="orchestrate"`) that spawns focused child
+subagents across N GPU cards, reacts to child results, self-heals raw tool-call
+leaks, enforces depth & child-count guardrails, and keeps going across turns
+until verified completion.
+"""
+from __future__ import annotations
+
+import re
+from collections import deque
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+ORCHESTRATOR_ROLES = frozenset({"orchestrator", "coordinator"})
+VALID_MODES = frozenset({"auto", "single", "orchestrate"})
+HARD_MAX_DEPTH = 3
+DEFAULT_MAX_DEPTH = 2
+DEFAULT_MAX_CHILDREN = 16
+DEFAULT_MAX_WAVES = 6
+
+# Matches raw tool-call XML/markup emitted directly as assistant text when a
+# local model failed to invoke the native tool-calling schema (e.g. `<tool_call><function=bash>`).
+_RAW_TOOL_CALL_LEAK_RE = re.compile(
+    r"(?:<\s*tool_call\b|<\s*function\s*=\s*[a-zA-Z0-9_-]+|<\s*parameter\s*=\s*[a-zA-Z0-9_-]+|\"tool_call\"\s*:\s*\{)",
+    re.I,
+)
+
+TERMINAL_STATUSES = frozenset({"done", "done_empty", "turn_cap", "timeout", "cancelled", "error"})
+
+
+def resolve_execution_mode(
+    role: str,
+    mode: str = "auto",
+    *,
+    depth: int = 0,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    read_only: bool = False,
+) -> Tuple[str, int, int]:
+    """Resolve effective execution mode (`single` vs `orchestrate`) with hard recursion bounds."""
+    role_l = (role or "implementer").strip().lower()
+    mode_l = (mode or "auto").strip().lower()
+    if mode_l not in VALID_MODES:
+        mode_l = "auto"
+
+    d = max(0, int(depth))
+    md = max(0, min(int(max_depth), HARD_MAX_DEPTH))
+
+    if mode_l == "single":
+        return "single", d, md
+
+    if mode_l == "orchestrate":
+        # Read-only roles cannot orchestrate writable trees unless explicitly writable;
+        # and any agent at depth >= max_depth MUST execute as a leaf (`single`) to prevent infinite recursion.
+        if d >= md:
+            return "single", d, md
+        return "orchestrate", d, md
+
+    # mode == "auto"
+    if role_l in ORCHESTRATOR_ROLES and not read_only and d < md:
+        return "orchestrate", d, md
+    return "single", d, md
+
+
+def compute_in_flight_reservations(jobs_map: Dict[str, Any]) -> Dict[str, int]:
+    """Count currently running/queued jobs per card_id and alias to prevent fanout stampedes."""
+    counts: Dict[str, int] = {}
+    for j in (jobs_map or {}).values():
+        if not isinstance(j, dict):
+            continue
+        if str(j.get("status") or "") not in ("running", "queued"):
+            continue
+        routing = j.get("routing") or {}
+        cid = str(j.get("card_id") or routing.get("card_id") or "").strip()
+        alias = str(j.get("model") or routing.get("resolved_alias") or "").strip()
+        if cid:
+            counts[cid] = counts.get(cid, 0) + 1
+        if alias and alias != cid:
+            counts[alias] = counts.get(alias, 0) + 1
+    return counts
+
+
+def detect_raw_tool_call_leak(answer: str, tool_calls: Sequence[str]) -> bool:
+    """Return True if the model printed raw `<tool_call>` markup without executing any real tools."""
+    if tool_calls:
+        return False
+    txt = (answer or "").strip()
+    if not txt:
+        return False
+    return bool(_RAW_TOOL_CALL_LEAK_RE.search(txt))
+
+
+def count_direct_and_descendant_children(
+    jobs_map: Dict[str, Any],
+    parent_job_id: str,
+) -> Tuple[int, List[str]]:
+    """Return `(total_descendants, direct_child_ids)` for `parent_job_id`."""
+    if not parent_job_id:
+        return 0, []
+    children_by_parent: Dict[str, List[str]] = {}
+    for jid, j in (jobs_map or {}).items():
+        if not isinstance(j, dict):
+            continue
+        p = str(j.get("parent_job_id") or "").strip()
+        if p:
+            children_by_parent.setdefault(p, []).append(str(jid))
+
+    direct = list(children_by_parent.get(parent_job_id, []))
+    visited: Set[str] = set()
+    q: deque[str] = deque(direct)
+    while q:
+        cur = q.popleft()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        for nxt in children_by_parent.get(cur, []):
+            if nxt not in visited:
+                q.append(nxt)
+    return len(visited), direct
+
+
+def check_child_budget(
+    jobs_map: Dict[str, Any],
+    parent_job_id: Optional[str],
+) -> Tuple[bool, str]:
+    """Enforce per-orchestrator `max_children` and `depth <= max_depth` safety limits."""
+    if not parent_job_id:
+        return True, ""
+    parent = (jobs_map or {}).get(parent_job_id)
+    if not isinstance(parent, dict):
+        return True, ""
+
+    p_depth = int(parent.get("depth") or 0)
+    p_max_depth = int(parent.get("max_depth") if parent.get("max_depth") is not None else DEFAULT_MAX_DEPTH)
+    if p_depth + 1 > p_max_depth:
+        return (
+            False,
+            f"Recursion depth limit reached: parent `{parent_job_id}` is at depth={p_depth} (max_depth={p_max_depth}).",
+        )
+
+    p_max_children = int(parent.get("max_children") or DEFAULT_MAX_CHILDREN)
+    total_desc, _ = count_direct_and_descendant_children(jobs_map, parent_job_id)
+    if total_desc >= p_max_children:
+        return (
+            False,
+            f"Child budget exhausted for `{parent_job_id}`: {total_desc}/{p_max_children} descendant subagents already spawned.",
+        )
+    return True, ""
+
+
+def collect_subtree_job_ids(jobs_map: Dict[str, Any], root_job_id: str) -> List[str]:
+    """Return `[root_job_id, ...all descendant job_ids]` in BFS order."""
+    children_by_parent: Dict[str, List[str]] = {}
+    for jid, j in (jobs_map or {}).items():
+        if not isinstance(j, dict):
+            continue
+        p = str(j.get("parent_job_id") or "").strip()
+        if p:
+            children_by_parent.setdefault(p, []).append(str(jid))
+
+    ordered: List[str] = []
+    seen: Set[str] = set()
+    q: deque[str] = deque([root_job_id])
+    while q:
+        cur = q.popleft()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        ordered.append(cur)
+        for ch in children_by_parent.get(cur, []):
+            if ch not in seen:
+                q.append(ch)
+    return ordered
+
+
+def build_job_tree(jobs_map: Dict[str, Any], root_job_id: Optional[str] = None, limit: int = 40) -> Dict[str, Any]:
+    """Build structured multi-card parent->child->grandchild execution tree + card breakdown."""
+    children_by_parent: Dict[str, List[str]] = {}
+    all_ids: List[str] = []
+    for jid, j in (jobs_map or {}).items():
+        if not isinstance(j, dict):
+            continue
+        all_ids.append(str(jid))
+        p = str(j.get("parent_job_id") or "").strip()
+        if p and p in jobs_map:
+            children_by_parent.setdefault(p, []).append(str(jid))
+
+    def _sort_key(jid: str) -> float:
+        return float((jobs_map.get(jid) or {}).get("started_epoch") or 0.0)
+
+    for p in children_by_parent:
+        children_by_parent[p].sort(key=_sort_key)
+
+    card_counts: Dict[str, int] = {}
+    status_counts: Dict[str, int] = {}
+
+    def _node(jid: str, seen: Set[str]) -> Dict[str, Any]:
+        seen.add(jid)
+        j = jobs_map.get(jid) or {}
+        routing = j.get("routing") or {}
+        card = str(j.get("card_id") or routing.get("card_id") or j.get("model") or "unknown")
+        st = str(j.get("status") or "unknown")
+        card_counts[card] = card_counts.get(card, 0) + 1
+        status_counts[st] = status_counts.get(st, 0) + 1
+        kids = [_node(ch, seen) for ch in children_by_parent.get(jid, []) if ch not in seen]
+        return {
+            "job_id": jid,
+            "parent_job_id": j.get("parent_job_id"),
+            "role": j.get("role"),
+            "mode": j.get("mode") or "single",
+            "depth": int(j.get("depth") or 0),
+            "card_id": card,
+            "model": j.get("model"),
+            "model_id": j.get("model_id"),
+            "effort": j.get("effort"),
+            "status": st,
+            "elapsed_s": j.get("elapsed_s", 0.0),
+            "done_check_passed": j.get("done_check_passed"),
+            "output_sha16": j.get("output_sha16"),
+            "task_preview": str(j.get("task_preview") or "")[:120],
+            "children": kids,
+        }
+
+    if root_job_id:
+        roots = [root_job_id] if root_job_id in jobs_map else []
+    else:
+        roots = [
+            jid for jid in all_ids
+            if not str((jobs_map.get(jid) or {}).get("parent_job_id") or "").strip()
+            or str((jobs_map.get(jid) or {}).get("parent_job_id") or "").strip() not in jobs_map
+        ]
+        roots.sort(key=_sort_key, reverse=True)
+        roots = roots[: max(1, int(limit))]
+
+    seen_all: Set[str] = set()
+    trees = [_node(r, seen_all) for r in roots if r not in seen_all]
+    return {
+        "root_job_id": root_job_id,
+        "roots_count": len(trees),
+        "total_nodes": sum(status_counts.values()),
+        "cards_used": card_counts,
+        "status_counts": status_counts,
+        "trees": trees,
+    }
+
+
+def format_job_tree_markdown(tree_data: Dict[str, Any]) -> str:
+    """Render concise ASCII/Markdown tree showing multi-card placement and status."""
+    lines = [
+        f"Swarm Tree: {tree_data['total_nodes']} jobs across {len(tree_data['cards_used'])} card(s) "
+        f"| cards={tree_data['cards_used']} | states={tree_data['status_counts']}",
+        "",
+    ]
+
+    def _walk(node: Dict[str, Any], prefix: str, is_last: bool, is_root: bool) -> None:
+        branch = "" if is_root else ("└── " if is_last else "├── ")
+        dc = ""
+        if node.get("done_check_passed") is True:
+            dc = " dc=PASS"
+        elif node.get("done_check_passed") is False:
+            dc = " dc=FAIL"
+        lines.append(
+            f"{prefix}{branch}`{node['job_id']}` [{node['status']}] "
+            f"role={node['role']} mode={node['mode']} d={node['depth']} "
+            f"card=`{node['card_id']}` ({node['model']}/{node['effort']}) "
+            f"{node.get('elapsed_s', 0)}s{dc} — {node.get('task_preview', '')[:70]}"
+        )
+        next_prefix = "" if is_root else (prefix + ("    " if is_last else "│   "))
+        kids = node.get("children") or []
+        for idx, ch in enumerate(kids):
+            _walk(ch, next_prefix, idx == len(kids) - 1, False)
+
+    for root in tree_data.get("trees") or []:
+        _walk(root, "", True, True)
+    return "\n".join(lines)
+
+
+def build_orchestrator_protocol_block(
+    *,
+    job_id: str,
+    parent_lane: str,
+    depth: int,
+    max_depth: int,
+    max_children: int,
+    max_waves: int,
+    topology: str,
+    fleet_budget: Optional[Dict[str, Any]] = None,
+    cli_bin: str = str(Path.home() / ".local" / "bin" / "local-subagent-ctl"),
+) -> str:
+    """Generate concise, actionable multi-wave orchestration instructions for `mode="orchestrate"`."""
+    budget = fleet_budget or {}
+    cards = budget.get("cards") or []
+    if cards:
+        card_desc = ", ".join(
+            f"{c['card_id']}({c['alias']}: {c['free_slots']}/{c['max_slots']} free, caps={','.join(c['capabilities'][:4])})"
+            for c in cards
+        )
+    else:
+        card_desc = "multi-card auto-discovery active"
+
+    return (
+        "=== RECURSIVE MULTI-CARD ORCHESTRATION MODE ===\n"
+        f"You are running in `mode=orchestrate` (job_id=`{job_id}`, depth={depth}/{max_depth}, "
+        f"max_children={max_children}, max_waves={max_waves}, topology=`{topology}`).\n"
+        f"Live healthy GPU cards: {card_desc}.\n"
+        "You MUST NOT try to do all multi-part exploration/implementation/verification solo in one flat turn.\n"
+        "Instead, drive a multi-turn, multi-wave workflow and KEEP GOING until the objective is verified:\n"
+        "1. DECOMPOSE & DISPATCH WAVE 1: Split independent pieces into focused `mode=single` leaf subagents "
+        "(roles: `explorer`/`researcher` for read-only scouts at `low` effort, `implementer` with disjoint file scope + "
+        "concrete `done_check` for edits, `verifier`/`auditor` for cross-card independent verification).\n"
+        "   - Use native `local_fleet_spawn` / `local_fleet_fanout` / `local_fleet_wait` / `local_fleet_result` / "
+        "`local_fleet_send` / `local_fleet_tree` tools when available in your toolset; otherwise invoke via bash:\n"
+        f"     `{cli_bin} spawn --parent-job-id {job_id}"
+        + (f" --parent-lane {parent_lane}" if parent_lane else "")
+        + f" --topology {topology} --mode single --role <role> --task \"<scoped task>\" [--done-check \"<cmd>\"] [--verify]`\n"
+        f"     `{cli_bin} fanout --parent-job-id {job_id}"
+        + (f" --parent-lane {parent_lane}" if parent_lane else "")
+        + f" --topology {topology} --concurrency 0 --wait --tasks-json '<json array>'`\n"
+        f"     `{cli_bin} wait --job-id <id1> --job-id <id2> --timeout 300` and `{cli_bin} result <id>`\n"
+        "2. REACT & KEEP GOING (WAVE 2..K): Read every child's actual output & `done_check` status. "
+        "If any child fails, leaves gaps, or unlocks the next dependent stage, reuse its KV-cached session with "
+        "`send` (`local-subagent-ctl send <child_id> \"<fix>\"`) or spawn the next focused wave. "
+        "Never stop after just spawning children — wait for them, verify their work, and iterate until done.\n"
+        "3. CROSS-CARD VERIFY & SYNTHESIZE: Before concluding, verify final claims/files/tests, inspect "
+        f"`{cli_bin} tree --job-id {job_id}`, and output one grounded synthesis listing child job_ids, "
+        "cards used, verified paths/checks, and end with:\n"
+        "SUBAGENT_RECEIPT: status=DONE|BLOCKED|NEEDS_DECISION evidence=<paths/checks/child_ids> next=<none|action>\n"
+        "=== END ORCHESTRATION MODE ==="
+    )
+
+
+def build_pending_children_followup_prompt(
+    parent_job_id: str,
+    child_summaries: Sequence[Dict[str, Any]],
+) -> str:
+    """Build an automatic continuation turn when an orchestrator paused before finishing child synthesis."""
+    lines = [
+        f"Your spawned child subagents under `{parent_job_id}` have finished! Review their verified outputs below and KEEP GOING:",
+        "",
+    ]
+    for c in child_summaries[:16]:
+        ans_prev = str(c.get("answer") or c.get("error") or "").strip().replace("\n", " ")[:400]
+        lines.append(
+            f"- `{c['job_id']}` role=`{c.get('role')}` card=`{c.get('card_id') or c.get('model')}` "
+            f"status=**{c.get('status')}** dc={c.get('done_check_passed')} sha16=`{c.get('output_sha16') or '-'}`: {ans_prev}"
+        )
+    lines.extend([
+        "",
+        "If any child failed or more dependent steps remain, fix or dispatch the next wave now. "
+        "Otherwise verify everything is complete and emit your final synthesis ending with: "
+        "SUBAGENT_RECEIPT: status=DONE|BLOCKED evidence=<paths/checks/child_ids> next=<none|action>",
+    ])
+    return "\n".join(lines)

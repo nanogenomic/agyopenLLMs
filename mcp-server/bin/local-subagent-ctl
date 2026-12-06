@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Contributors. Licensed under the Apache-2.0 License.
+"""CLI mirror for local-llm-swarm-mcp (multi-card N-GPU + recursive orchestrate mode)."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+LIB_DIR = Path(os.environ.get("LOCAL_LLM_SWARM_LIB_DIR", str(Path(__file__).resolve().parent.parent)))
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import server as srv  # noqa: E402
+
+
+def _print_result(res: Any, raw_json: bool = False) -> int:
+    sc = getattr(res, "structured_content", None)
+    if raw_json and sc is not None:
+        print(json.dumps(sc, indent=2))
+    else:
+        for item in getattr(res, "content", []) or []:
+            txt = getattr(item, "text", None)
+            if txt:
+                print(txt)
+    return 1 if getattr(res, "is_error", False) else 0
+
+
+async def _dispatch(args: argparse.Namespace) -> int:
+    if args.cmd == "models":
+        res = await srv.local_models(timeout_s=args.timeout)
+        return _print_result(res, args.json)
+
+    if args.cmd == "spawn":
+        files: List[str] = list(args.file or [])
+        parent_lane = (
+            args.parent_lane
+            or args.parent_conv_id
+            or os.environ.get("PI_SWARM_PARENT_LANE")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or None
+        )
+        parent_job_id = args.parent_job_id or os.environ.get("PI_SWARM_PARENT_JOB_ID") or None
+        res = await srv.local_subagent_spawn(
+            task=args.task,
+            role=args.role,
+            mode=args.mode,
+            model=args.model,
+            effort=args.effort,
+            backend=args.backend,
+            cwd=args.cwd or str(Path.cwd()),
+            files=files or None,
+            read_only=args.read_only,
+            verify=args.verify,
+            session_id=args.session_id,
+            timeout_s=args.timeout,
+            parent_job_id=parent_job_id,
+            parent_lane=parent_lane,
+            done_check=args.done_check or "",
+            max_continuations=args.max_continuations,
+            max_depth=args.max_depth,
+            max_children=args.max_children,
+            max_waves=args.max_waves,
+            exclude_card_ids=list(args.exclude_card or []) or None,
+            topology=args.topology,
+            include_gestalt=args.include_gestalt,
+        )
+        return _print_result(res, args.json)
+
+    if args.cmd == "orchestrate":
+        files = list(args.file or [])
+        parent_lane = (
+            args.parent_lane
+            or args.parent_conv_id
+            or os.environ.get("PI_SWARM_PARENT_LANE")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or None
+        )
+        res = await srv.local_swarm_orchestrate(
+            objective=args.objective,
+            cwd=args.cwd or str(Path.cwd()),
+            topology=args.topology,
+            model=args.model,
+            effort=args.effort,
+            backend=args.backend,
+            max_depth=args.max_depth,
+            max_children=args.max_children,
+            max_waves=args.max_waves,
+            verify=args.verify,
+            done_check=args.done_check or "",
+            timeout_s=args.timeout,
+            wait=args.wait,
+            parent_lane=parent_lane,
+            files=files or None,
+            include_gestalt=args.include_gestalt,
+        )
+        return _print_result(res, args.json)
+
+    if args.cmd == "fanout":
+        raw = Path(args.tasks_json).read_text(encoding="utf-8") if Path(args.tasks_json).is_file() else args.tasks_json
+        tasks = json.loads(raw)
+        parent_lane = (
+            args.parent_lane
+            or args.parent_conv_id
+            or os.environ.get("PI_SWARM_PARENT_LANE")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or None
+        )
+        parent_job_id = args.parent_job_id or os.environ.get("PI_SWARM_PARENT_JOB_ID") or None
+        res = await srv.local_subagent_fanout(
+            tasks=tasks,
+            concurrency=args.concurrency,
+            default_model=args.model,
+            default_effort=args.effort,
+            default_backend=args.backend,
+            verify=args.verify,
+            wait=args.wait,
+            timeout_s=args.timeout,
+            parent_job_id=parent_job_id,
+            parent_lane=parent_lane,
+            topology=args.topology,
+            include_gestalt=args.include_gestalt,
+        )
+        return _print_result(res, args.json)
+
+    if args.cmd == "status":
+        res = await srv.local_subagent_status(job_id=args.job_id, batch_id=args.batch_id, limit=args.limit)
+        return _print_result(res, args.json)
+
+    if args.cmd == "tree":
+        res = await srv.local_subagent_tree(job_id=args.job_id, limit=args.limit)
+        return _print_result(res, args.json)
+
+    if args.cmd == "wait":
+        res = await srv.local_subagent_wait(
+            job_ids=args.job_id or None,
+            batch_id=args.batch_id,
+            timeout_s=args.timeout,
+        )
+        return _print_result(res, args.json)
+
+    if args.cmd == "result":
+        res = await srv.local_subagent_result(job_id=args.job_id, max_chars=args.max_chars)
+        return _print_result(res, args.json)
+
+    if args.cmd == "send":
+        res = await srv.local_subagent_send(job_id=args.job_id, message=args.message, timeout_s=args.timeout)
+        return _print_result(res, args.json)
+
+    if args.cmd == "cancel":
+        res = await srv.local_subagent_cancel(job_id=args.job_id, cascade=args.cascade)
+        return _print_result(res, args.json)
+
+    if args.cmd == "gestalt":
+        lane_id = args.lane_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
+        res = await srv.local_swarm_gestalt(lane_id=lane_id, query=args.query)
+        return _print_result(res, args.json)
+
+    if args.cmd == "gestalt-update":
+        lane_id = args.lane_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
+        res = await srv.local_swarm_gestalt_update(scope=args.scope, content=args.content, lane_id=lane_id)
+        return _print_result(res, args.json)
+
+    if args.cmd == "completions":
+        p = getattr(srv, "COMPLETIONS_LOG_PATH", Path(str(Path.home() / ".local" / "state" / "local-llm-swarm" / "completions.jsonl")))
+        if not p.is_file():
+            print("[]" if args.json else "(no completions yet)")
+            return 0
+        lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()][-args.tail :]
+        if args.json:
+            print(json.dumps([json.loads(ln) for ln in lines], indent=2))
+        else:
+            for ln in lines:
+                r = json.loads(ln)
+                print(
+                    f"{r.get('ts_utc')} {r.get('job_id')} role={r.get('role')} model={r.get('model')} "
+                    f"status={r.get('status')} dc={r.get('done_check_passed')} elapsed={r.get('elapsed_s')}s "
+                    f"sha16={r.get('output_sha16')} | {str(r.get('answer_preview') or '')[:100]}"
+                )
+        return 0
+
+    return 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="CLI mirror for local-llm-swarm-mcp multi-card async subagents")
+    ap.add_argument("--json", action="store_true", help="Print structured JSON output")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    pm = sub.add_parser("models", help="Show live local LLM engine telemetry across all N cards")
+    pm.add_argument("--timeout", type=float, default=1.0)
+
+    topo_choices = ["", "qwen4_primary", "cooperative_dual", "multi_card_spread", "hybrid_external"]
+    topo_help = "Topology: qwen4_primary | cooperative_dual | multi_card_spread (proportional N-card spread) | hybrid_external"
+    role_help = "Role preset: explorer, verifier, auditor, implementer, researcher, coordinator, orchestrator, general, reviewer"
+    mode_choices = ["auto", "single", "orchestrate"]
+
+    ps = sub.add_parser("spawn", help="Spawn a non-blocking async local subagent (<200ms)")
+    ps.add_argument("--task", required=True)
+    ps.add_argument("--role", default="implementer", help=role_help)
+    ps.add_argument("--mode", default="auto", choices=mode_choices, help="Execution mode: single (leaf worker) or orchestrate (spawns focused children & keeps going)")
+    ps.add_argument("--model", default="auto")
+    ps.add_argument("--effort", default="auto")
+    ps.add_argument("--backend", default="pi")
+    ps.add_argument("--cwd", default="")
+    ps.add_argument("--file", action="append", default=[])
+    ps.add_argument("--read-only", dest="read_only", action="store_true", default=None)
+    ps.add_argument("--writable", dest="read_only", action="store_false")
+    ps.add_argument("--verify", action="store_true", default=False)
+    ps.add_argument("--session-id", default=None)
+    ps.add_argument("--parent-job-id", default=None)
+    ps.add_argument("--parent-lane", default=None)
+    ps.add_argument("--parent-conv-id", default=None, help="Alias for --parent-lane")
+    ps.add_argument("--topology", default="", choices=topo_choices, help=topo_help)
+    ps.add_argument("--no-gestalt", dest="include_gestalt", action="store_false", default=True)
+    ps.add_argument("--done-check", default="")
+    ps.add_argument("--max-continuations", type=int, default=2)
+    ps.add_argument("--max-depth", type=int, default=2)
+    ps.add_argument("--max-children", type=int, default=16)
+    ps.add_argument("--max-waves", type=int, default=6)
+    ps.add_argument("--exclude-card", action="append", default=[], help="Exclude specific card_id/alias for cross-card independence")
+    ps.add_argument("--timeout", type=int, default=600)
+
+    po = sub.add_parser("orchestrate", help="Launch a multi-wave, multi-card autonomous orchestrator")
+    po.add_argument("--objective", "--task", dest="objective", required=True)
+    po.add_argument("--topology", default="multi_card_spread", choices=topo_choices, help=topo_help)
+    po.add_argument("--model", default="auto")
+    po.add_argument("--effort", default="auto")
+    po.add_argument("--backend", default="pi")
+    po.add_argument("--cwd", default="")
+    po.add_argument("--file", action="append", default=[])
+    po.add_argument("--verify", action="store_true", default=False)
+    po.add_argument("--wait", action="store_true", default=False)
+    po.add_argument("--done-check", default="")
+    po.add_argument("--max-depth", type=int, default=2)
+    po.add_argument("--max-children", type=int, default=16)
+    po.add_argument("--max-waves", type=int, default=6)
+    po.add_argument("--parent-lane", default=None)
+    po.add_argument("--parent-conv-id", default=None)
+    po.add_argument("--no-gestalt", dest="include_gestalt", action="store_false", default=True)
+    po.add_argument("--timeout", type=int, default=900)
+
+    pf = sub.add_parser("fanout", help="Spawn async multi-card batch (up to 64 tasks, concurrency=0 auto-scales across all cards)")
+    pf.add_argument("--tasks-json", required=True, help="JSON string or path to JSON array")
+    pf.add_argument("--concurrency", type=int, default=0, help="0 = auto-size from live healthy multi-card headroom")
+    pf.add_argument("--model", default="auto")
+    pf.add_argument("--effort", default="auto")
+    pf.add_argument("--backend", default="pi")
+    pf.add_argument("--verify", action="store_true", default=False)
+    pf.add_argument("--wait", action="store_true", default=False)
+    pf.add_argument("--parent-job-id", default=None)
+    pf.add_argument("--parent-lane", default=None)
+    pf.add_argument("--parent-conv-id", default=None)
+    pf.add_argument("--topology", default="", choices=topo_choices, help=topo_help)
+    pf.add_argument("--no-gestalt", dest="include_gestalt", action="store_false", default=True)
+    pf.add_argument("--timeout", type=int, default=600)
+
+    pst = sub.add_parser("status", help="List or inspect job status")
+    pst.add_argument("--job-id", default=None)
+    pst.add_argument("--batch-id", default=None)
+    pst.add_argument("--limit", type=int, default=20)
+
+    ptr = sub.add_parser("tree", help="Inspect recursive parent->child->grandchild multi-card tree")
+    ptr.add_argument("--job-id", default=None)
+    ptr.add_argument("--limit", type=int, default=25)
+
+    pw = sub.add_parser("wait", help="Wait for job_id(s) or batch_id")
+    pw.add_argument("--job-id", action="append", default=[])
+    pw.add_argument("--batch-id", default=None)
+    pw.add_argument("--timeout", type=int, default=120)
+
+    pr = sub.add_parser("result", help="Get full structured result for job_id")
+    pr.add_argument("job_id")
+    pr.add_argument("--max-chars", type=int, default=16000)
+    pr.add_argument("--tail", type=int, default=None, help="Deprecated compatibility alias")
+
+    psn = sub.add_parser("send", help="Send follow-up turn to finished subagent reusing KV session")
+    psn.add_argument("job_id")
+    psn.add_argument("message")
+    psn.add_argument("--timeout", type=int, default=600)
+
+    pc = sub.add_parser("cancel", help="Cancel running subagent (and descendants by default)")
+    pc.add_argument("job_id")
+    pc.add_argument("--no-cascade", dest="cascade", action="store_false", default=True)
+
+    pg = sub.add_parser("gestalt", help="Inspect live cluster & lane Gestalt packet")
+    pg.add_argument("--lane-id", default="")
+    pg.add_argument("--query", default="")
+
+    pgu = sub.add_parser("gestalt-update", help="Update cluster or lane Gestalt document")
+    pgu.add_argument("--scope", required=True, choices=["cluster", "lane"])
+    pgu.add_argument("--content", required=True)
+    pgu.add_argument("--lane-id", default="")
+
+    pco = sub.add_parser("completions", help="Show terminal completion receipts log")
+    pco.add_argument("--tail", type=int, default=10)
+
+    return ap
+
+
+def main() -> int:
+    ap = build_parser()
+    args = ap.parse_args()
+    return asyncio.run(_dispatch(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

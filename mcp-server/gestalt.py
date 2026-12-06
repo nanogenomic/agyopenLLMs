@@ -3,7 +3,7 @@
 """Long-Standing Cluster & Lane Gestalt + Active Skill Router + Cooperative Dual-Model Topology.
 
 Gives every local orchestrator and subagent persistent situational awareness without ever
-mutating `messages[0]` (preserving 100% radix KV prefix cache sharing on SGLang).
+mutating `messages[0]` (preserving 100% radix KV prefix cache sharing on Zeta SGLang).
 """
 from __future__ import annotations
 
@@ -30,7 +30,16 @@ try:
 except Exception:
     _probe_all_engines = None
 
-DEFAULT_STATE_DIR = (Path.home() / ".local/state/local-llm-swarm-mcp")
+try:
+    from live_registry import (
+        get_gestalt_discipline_snippet as _get_gestalt_discipline_snippet,
+        get_live_registry_snapshot as _get_live_registry_snapshot,
+    )
+except Exception:
+    _get_gestalt_discipline_snippet = None
+    _get_live_registry_snapshot = None
+
+DEFAULT_STATE_DIR = Path(str(Path.home() / ".local" / "state" / "local-llm-swarm-mcp"))
 DEFAULT_GESTALT_DIR = Path(
     os.environ.get("LOCAL_SWARM_GESTALT_DIR", str(DEFAULT_STATE_DIR / "gestalt"))
 )
@@ -128,6 +137,26 @@ SWARM_TOPOLOGIES: Dict[str, Dict[str, Any]] = {
         "summary": (
             "Qwen4 (:8014 high) primary orchestrator managing parallel Qwen4 workers "
             "plus Flash-Next (:8012 medium) vision and >512K long-context specialists."
+        ),
+    },
+    "multi_card_spread": {
+        "id": "multi_card_spread",
+        "title": "Multi-Card Proportional Spread (N-GPU Scale)",
+        "recommended": False,
+        "orchestrator": {
+            "model": "auto",
+            "endpoint": "least-loaded capable card",
+            "effort": "high",
+            "non_blocking": True,
+        },
+        "workers": {
+            "model": "auto",
+            "placement": "proportional free-slot & KV-pressure load balancing across all healthy N GPU cards",
+            "cross_card_verify": True,
+        },
+        "summary": (
+            "Weighted least-loaded placement spreading orchestrator waves, parallel workers, "
+            "and cross-card independent verifiers across all healthy GPU cards (built-in + fleet.json)."
         ),
     },
     "hybrid_external": {
@@ -364,11 +393,11 @@ def _format_engines_section(probe_timeout: float = 1.0) -> List[str]:
         except Exception:
             pass
     return [
-        "- `qwen4`: `127.0.0.1:8014` | `qwen4-35b-a3b` (GPU1, 32 slots, 1M DFlash2 B=8, effort: off|low|high|xhigh)",
-        "- `flash-next`: `127.0.0.1:8012` | `qwen38-flash-next` (GPU2, 8 slots, 2M+Vision, effort: off|low|medium|xhigh)",
-        "- `lfm3`: `127.0.0.1:8108 -> Local :8113` | `LFM3-1.7B` (256K ctx)",
-        "- `lfm3-vl`: `Router :8000 -> :8118` | `lfm3-vl` (Vision 64K)",
-        "- `cascade`: `127.0.0.1:8020` | `local-cascade` (Local 3-tier heuristic cascade proxy)",
+        "- `qwen4`: `127.0.0.1:8014` | `qwen4-35b-a3b` (Zeta GPU1, 32 slots, 1M DFlash2 B=8, effort: off|low|high|xhigh)",
+        "- `flash-next`: `127.0.0.1:8012` | `qwen38-flash-next` (Zeta GPU2, 8 slots, 2M+Vision, effort: off|low|medium|xhigh)",
+        "- `lfm3`: `127.0.0.1:8108 -> Delta :8113` | `LFM3-1.7B` (256K ctx)",
+        "- `lfm3-vl`: `Delta :8000 -> :8118` | `lfm3-vl` (Vision 64K)",
+        "- `cascade`: `127.0.0.1:8020` | `local-cascade-emeans64` (Alpha 3-tier E-Means 64 proxy)",
     ]
 
 
@@ -406,7 +435,7 @@ def refresh_cluster_gestalt(
         *engine_lines,
         "",
         "## Compute Boundaries",
-        "- **Primary Host**: AGY App/CLI, MCP server, viewer daemon `:8791`, optional `:8020` cascade proxy.",
+        "- **Alpha** (head node): Orchee hub, Postgres, AGY App/CLI, `:8020` cascade proxy; avoid heavy CPU/GPU batch.",
         "- **Beta** (128-core EPYC): CPU batch via `~/cpusched/cpu-run --bead <id> --cores <N> -- <cmd>`.",
         "- **Delta** (`127.0.0.1`): 2x RTX PRO 6000 + PRO 4000 via `~/gpusched/gpusched advise|add` + `:8000` router.",
         "- **Zeta** (`127.0.0.1`): GPU1 `:8014` Qwen4 (32 slots), GPU2 `:8012` Flash-Next (8 slots, NEVER train on GPU2), TT `p150a` via `--placement-profile tt`.",
@@ -1002,16 +1031,38 @@ def build_agent_gestalt_packet(
     else:
         skill_lines.append("- (No domain skills matched)")
 
+    discipline_block = ""
+    if _get_gestalt_discipline_snippet is not None:
+        try:
+            discipline_block = _get_gestalt_discipline_snippet(max_tokens=120)
+        except Exception:
+            discipline_block = ""
+
+    live_reg_block = ""
+    if _get_live_registry_snapshot is not None:
+        try:
+            lr_snap = _get_live_registry_snapshot(ttl_s=30.0, force=False, cache_dir=gdir, max_tokens=480)
+            live_reg_block = str(lr_snap.get("manifest_md") or "").strip()
+        except Exception:
+            live_reg_block = ""
+
     lane_block = ""
     if lane_md:
-        lane_block = "\n## Lane Gestalt\n" + _compact_markdown_lines(lane_md, max_lines=18)
+        lane_block = "\n## Lane Gestalt\n" + _compact_markdown_lines(lane_md, max_lines=16)
 
-    cluster_block = "\n## Cluster Gestalt\n" + _compact_markdown_lines(cluster_md, max_lines=14)
+    cluster_block = "\n## Cluster Gestalt\n" + _compact_markdown_lines(cluster_md, max_lines=10)
 
-    core_text = "\n".join(header + skill_lines)
+    core_parts = list(header + skill_lines)
+    if discipline_block:
+        core_parts.extend(["", discipline_block])
+    core_text = "\n".join(core_parts)
     remaining = budget - estimate_tokens(core_text) - 24
+    if remaining > 120 and live_reg_block:
+        lr_budget = min(480, int(remaining * 0.45) if (lane_block or cluster_block) else remaining)
+        core_text += "\n\n" + truncate_to_tokens(live_reg_block, max(120, lr_budget))
+        remaining = budget - estimate_tokens(core_text) - 20
     if remaining > 120 and lane_block:
-        lane_budget = int(remaining * (0.62 if cluster_block else 1.0))
+        lane_budget = int(remaining * (0.65 if cluster_block else 1.0))
         core_text += "\n" + truncate_to_tokens(lane_block, lane_budget)
         remaining = budget - estimate_tokens(core_text) - 16
     if remaining > 80 and cluster_block:
@@ -1064,6 +1115,21 @@ def get_gestalt_snapshot(
     lanes, _ = _query_agy_lanes(db_path=agy_db_path, jobs=_load_jobs_list(jobs_path), limit=12)
     skills = discover_skills(skills_dirs=skills_dirs)
 
+    live_reg: Dict[str, Any] = {}
+    live_reg_md = ""
+    discipline_md = ""
+    if _get_live_registry_snapshot is not None:
+        try:
+            live_reg = _get_live_registry_snapshot(ttl_s=30.0, force=False, cache_dir=gdir, max_tokens=480)
+            live_reg_md = str(live_reg.get("manifest_md") or "")
+        except Exception:
+            live_reg = {}
+    if _get_gestalt_discipline_snippet is not None:
+        try:
+            discipline_md = _get_gestalt_discipline_snippet(max_tokens=120)
+        except Exception:
+            discipline_md = ""
+
     return {
         "ok": True,
         "updated_utc": _utc_now(),
@@ -1078,6 +1144,9 @@ def get_gestalt_snapshot(
         "topologies": SWARM_TOPOLOGIES,
         "active_lanes": lanes,
         "skills_count": len(skills),
+        "live_registry": live_reg,
+        "live_registry_md": redact_secrets(live_reg_md),
+        "gestalt_discipline_md": redact_secrets(discipline_md),
     }
 
 
