@@ -1543,7 +1543,7 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     max_cont = max(0, min(default_mc, 8 if mode == "orchestrate" else 4))
     cancel_marker = SPECS_DIR / f"{job_id}.cancelled"
     t0 = time.perf_counter()
-    tool_leak_recovered = False
+    tool_leak_recoveries = 0
     reported_child_ids: set[str] = set()
 
     # Stamp live runner PID immediately (crucial for inline verify=True children spawned with launch_detached=False!)
@@ -1717,13 +1717,13 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
         # fail over to an alternate healthy card (excluding the leaking card) or retry cleanly!
         if (
             not cancel_marker.is_file()
-            and not tool_leak_recovered
+            and tool_leak_recoveries < 2
             and attempt < max_cont
             and remaining_after > 30
             and backend in ("pi", "omp", "agy-sdk")
-            and detect_raw_tool_call_leak(ans, last_turn.get("tool_calls") or [])
+            and detect_raw_tool_call_leak(ans, last_turn.get("tool_calls") or [], allow_mid_session=True)
         ):
-            tool_leak_recovered = True
+            tool_leak_recoveries += 1
             cur_card_id = str((active_spec.get("routing") or {}).get("card_id") or (active_spec.get("routing") or {}).get("resolved_alias") or "")
             cur_alias = str((active_spec.get("routing") or {}).get("resolved_alias") or "")
             raw_task_s = str(spec.get("raw_task") or prompt)

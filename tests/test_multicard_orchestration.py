@@ -560,3 +560,16 @@ def test_inline_verifier_pid_reconcile_and_canonical_lane8() -> None:
     assert l1 == "1132201c" and l2 == "1132201c"
     assert full1 == "1132201c-7bda-4fed-a2bf-c278e4423045"
     assert full2 == "1132201c-7bda-4fed-a2bf-c278e4423045"
+
+
+def test_mid_session_raw_tool_call_leak_detection() -> None:
+    leaked = (
+        "The file was never written (turn budget exhausted last round). "
+        "I'll write it now.<tool_call> <function=bash>  cat > out.py"
+    )
+    assert oe.detect_raw_tool_call_leak(leaked, ["read", "bash"]) is False
+    assert oe.detect_raw_tool_call_leak(leaked, ["read", "bash"], allow_mid_session=True) is True
+    fenced = "Example snippet:\n```xml\n<tool_call><function=bash>ls</function></tool_call>\n```\nDone."
+    assert oe.detect_raw_tool_call_leak(fenced, ["read"], allow_mid_session=True) is False
+    with_receipt = f"{leaked}\nSUBAGENT_RECEIPT: status=DONE evidence=ok next=none"
+    assert oe.detect_raw_tool_call_leak(with_receipt, ["read"], allow_mid_session=True) is False

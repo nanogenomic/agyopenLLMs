@@ -38,8 +38,8 @@ async def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "spawn":
         files: List[str] = list(args.file or [])
         parent_lane = (
-            args.parent_lane
-            or args.parent_conv_id
+            args.parent_conv_id
+            or args.parent_lane
             or os.environ.get("PI_SWARM_PARENT_LANE")
             or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
             or None
@@ -74,8 +74,8 @@ async def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "orchestrate":
         files = list(args.file or [])
         parent_lane = (
-            args.parent_lane
-            or args.parent_conv_id
+            args.parent_conv_id
+            or args.parent_lane
             or os.environ.get("PI_SWARM_PARENT_LANE")
             or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
             or None
@@ -104,8 +104,8 @@ async def _dispatch(args: argparse.Namespace) -> int:
         raw = Path(args.tasks_json).read_text(encoding="utf-8") if Path(args.tasks_json).is_file() else args.tasks_json
         tasks = json.loads(raw)
         parent_lane = (
-            args.parent_lane
-            or args.parent_conv_id
+            args.parent_conv_id
+            or args.parent_lane
             or os.environ.get("PI_SWARM_PARENT_LANE")
             or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
             or None
@@ -132,7 +132,7 @@ async def _dispatch(args: argparse.Namespace) -> int:
         return _print_result(res, args.json)
 
     if args.cmd == "tree":
-        res = await srv.local_subagent_tree(job_id=args.job_id, limit=args.limit)
+        res = await srv.local_subagent_tree(job_id=args.job_id or args.pos_job_id, limit=args.limit)
         return _print_result(res, args.json)
 
     if args.cmd == "wait":
@@ -265,6 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
     pst.add_argument("--limit", type=int, default=20)
 
     ptr = sub.add_parser("tree", help="Inspect recursive parent->child->grandchild multi-card tree")
+    ptr.add_argument("pos_job_id", nargs="?", default=None, help="Optional positional root job_id")
     ptr.add_argument("--job-id", default=None)
     ptr.add_argument("--limit", type=int, default=25)
 

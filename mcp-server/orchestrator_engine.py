@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Contributors. Licensed under the Apache-2.0 License.
+# SPDX-License-Identifier: MIT
 """Recursive Multi-Turn Orchestration & Multi-Card Subtree Manager (`orchestrator_engine.py`).
 
 Separates focused single-agent execution (`mode="single"`) from autonomous
@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 ORCHESTRATOR_ROLES = frozenset({"orchestrator", "coordinator"})
@@ -83,14 +82,37 @@ def compute_in_flight_reservations(jobs_map: Dict[str, Any]) -> Dict[str, int]:
     return counts
 
 
-def detect_raw_tool_call_leak(answer: str, tool_calls: Sequence[str]) -> bool:
-    """Return True if the model printed raw `<tool_call>` markup without executing any real tools."""
-    if tool_calls:
-        return False
+# Matches explicit mid-session raw tool-call leaks even after earlier tools ran
+# (e.g. Qwen4 SGLang emitting `<tool_call> <function=bash>` at high turn depth).
+_MID_SESSION_TOOL_LEAK_RE = re.compile(
+    r"<\s*tool_call\s*>\s*<\s*function\s*=\s*[a-zA-Z0-9_-]+",
+    re.I,
+)
+_FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+
+
+def detect_raw_tool_call_leak(
+    answer: str,
+    tool_calls: Sequence[str],
+    *,
+    allow_mid_session: bool = False,
+) -> bool:
+    """Return True if the model printed raw `<tool_call>` markup instead of calling tools natively.
+
+    When `allow_mid_session=True`, also catches late-turn leaks (`<tool_call> <function=...>`)
+    outside fenced code blocks when no `SUBAGENT_RECEIPT` was produced.
+    """
     txt = (answer or "").strip()
     if not txt:
         return False
-    return bool(_RAW_TOOL_CALL_LEAK_RE.search(txt))
+    if not tool_calls:
+        return bool(_RAW_TOOL_CALL_LEAK_RE.search(txt))
+    if not allow_mid_session:
+        return False
+    if "SUBAGENT_RECEIPT" in txt:
+        return False
+    stripped = _FENCED_CODE_BLOCK_RE.sub("", txt)
+    return bool(_MID_SESSION_TOOL_LEAK_RE.search(stripped))
 
 
 def count_direct_and_descendant_children(
@@ -288,7 +310,7 @@ def build_orchestrator_protocol_block(
     max_waves: int,
     topology: str,
     fleet_budget: Optional[Dict[str, Any]] = None,
-    cli_bin: str = str(Path.home() / ".local" / "bin" / "local-subagent-ctl"),
+    cli_bin: str = "local-subagent-ctl",
 ) -> str:
     """Generate concise, actionable multi-wave orchestration instructions for `mode="orchestrate"`."""
     budget = fleet_budget or {}
