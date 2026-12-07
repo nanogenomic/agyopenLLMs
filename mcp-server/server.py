@@ -143,6 +143,8 @@ _TOPOLOGY_ALIASES = {
     "qwen4_primary": "qwen4_primary",
     "cooperative": "cooperative_dual",
     "cooperative_dual": "cooperative_dual",
+    "qwen4-orch-fn-subs": "multi_card_spread",
+    "custom": "multi_card_spread",
     "multi-card": "multi_card_spread",
     "multi_card": "multi_card_spread",
     "spread": "multi_card_spread",
@@ -1159,6 +1161,9 @@ def _execute_single_backend_turn(
     env["PI_SWARM_PARENT_JOB_ID"] = job_id
     env["PI_SWARM_MAX_CHILDREN"] = str(max_children)
     env["PI_SWARM_TOPOLOGY"] = str(spec.get("topology") or "qwen4_primary")
+    env["PI_SWARM_SUBAGENT_MODEL"] = str(spec.get("subagent_model") or "auto")
+    env["PI_SWARM_SUBAGENT_EFFORT"] = str(spec.get("subagent_effort") or "auto")
+    env["PI_SWARM_SUBAGENT_BACKEND"] = str(spec.get("subagent_backend") or "auto")
     if spec.get("agy_lane"):
         env["PI_SWARM_PARENT_LANE"] = str(spec["agy_lane"])
     env["LOCAL_SUBAGENT_CTL_BIN"] = str(Path.home() / ".local" / "bin" / "local-subagent-ctl")
@@ -2096,6 +2101,9 @@ def _spawn_job_record_and_spec(
     exclude_card_ids: Optional[List[str]] = None,
     reserved_by_card: Optional[Dict[str, int]] = None,
     enforce_child_budget: bool = True,
+    subagent_model: str = "auto",
+    subagent_effort: str = "auto",
+    subagent_backend: str = "auto",
 ) -> Dict[str, Any]:
     _ensure_state_dirs()
     job_id = f"sub-{uuid.uuid4().hex[:10]}"
@@ -2106,20 +2114,46 @@ def _spawn_job_record_and_spec(
     snap_jobs = _read_jobs_unlocked()
     jobs_map = snap_jobs.get("jobs") or {}
 
-    # Derive depth from parent_job_id & enforce recursion/child-count guardrails
+    # Derive depth from parent_job_id & inherit orchestrator subagent defaults when child asks for auto
     derived_depth = int(depth) if depth is not None else 0
     derived_max_depth = int(max_depth)
+    eff_sub_model = (subagent_model or "auto").strip() or "auto"
+    eff_sub_effort = (subagent_effort or "auto").strip().lower() or "auto"
+    eff_sub_backend = (subagent_backend or "auto").strip().lower() or "auto"
+    if eff_sub_backend not in ("auto",) and eff_sub_backend not in VALID_BACKENDS:
+        eff_sub_backend = "auto"
+
     if parent_job_id and isinstance(jobs_map.get(parent_job_id), dict):
         pjob = jobs_map[parent_job_id]
         if depth is None:
             derived_depth = int(pjob.get("depth") or 0) + 1
         if pjob.get("max_depth") is not None:
             derived_max_depth = min(derived_max_depth, int(pjob["max_depth"]))
+        # Inherit parent's configured subagent defaults when child uses "auto"
+        p_sub_model = str(pjob.get("subagent_model") or "auto").strip()
+        p_sub_effort = str(pjob.get("subagent_effort") or "auto").strip()
+        p_sub_backend = str(pjob.get("subagent_backend") or "auto").strip().lower()
+        if (model or "auto").strip().lower() == "auto" and p_sub_model and p_sub_model.lower() != "auto":
+            model = p_sub_model
+        if (effort or "auto").strip().lower() == "auto" and p_sub_effort and p_sub_effort.lower() != "auto":
+            effort = p_sub_effort
+        if (backend or "auto").strip().lower() == "auto":
+            backend = p_sub_backend if p_sub_backend in VALID_BACKENDS else "pi"
+        # Propagate subagent policy down multi-wave sub-orchestrators when unset
+        if eff_sub_model.lower() == "auto" and p_sub_model and p_sub_model.lower() != "auto":
+            eff_sub_model = p_sub_model
+        if eff_sub_effort == "auto" and p_sub_effort and p_sub_effort.lower() != "auto":
+            eff_sub_effort = p_sub_effort.lower()
+        if eff_sub_backend == "auto" and p_sub_backend in VALID_BACKENDS:
+            eff_sub_backend = p_sub_backend
         # Verifier children bypass child_budget slightly if spawned by verify=True; regular children enforce strictly
         if enforce_child_budget and role != "verifier":
             ok_budget, budget_err = check_child_budget(jobs_map, parent_job_id)
             if not ok_budget:
                 raise ValueError(budget_err)
+
+    if (backend or "auto").strip().lower() == "auto":
+        backend = "pi"
 
     eff_mode, eff_depth, eff_max_depth = resolve_execution_mode(
         role,
@@ -2210,6 +2244,9 @@ def _spawn_job_record_and_spec(
             max_waves=eff_max_waves,
             topology=topo_id,
             fleet_budget=fleet_b,
+            subagent_model=eff_sub_model,
+            subagent_effort=eff_sub_effort,
+            subagent_backend=eff_sub_backend,
         )
         prompt = f"{orch_block}\n\n{prompt}"
 
@@ -2275,6 +2312,9 @@ def _spawn_job_record_and_spec(
         "card_id": resolved_card_id,
         "backend": backend,
         "topology": topo_id,
+        "subagent_model": eff_sub_model,
+        "subagent_effort": eff_sub_effort,
+        "subagent_backend": eff_sub_backend,
         "gestalt_included": gestalt_included,
         "custom_api": custom_api,
         "read_only": eff_ro,
@@ -2316,6 +2356,9 @@ def _spawn_job_record_and_spec(
         "card_id": resolved_card_id,
         "backend": backend,
         "topology": topo_id,
+        "subagent_model": eff_sub_model,
+        "subagent_effort": eff_sub_effort,
+        "subagent_backend": eff_sub_backend,
         "gestalt_included": gestalt_included,
         "custom_api": custom_api,
         "model": resolved["resolved_alias"],
@@ -2722,9 +2765,9 @@ def _validate_spawn_args(
     role_norm = (role or "implementer").strip().lower()
     if role_norm not in ROLE_PRESETS:
         return f"Invalid role '{role}'. Valid roles: {sorted(ROLE_PRESETS.keys())}", "", "", "", Path("."), 0
-    backend_norm = (backend or "pi").strip().lower()
-    if backend_norm not in VALID_BACKENDS:
-        return f"Invalid backend '{backend}'. Valid backends: {sorted(VALID_BACKENDS)}", "", "", "", Path("."), 0
+    backend_norm = (backend or "auto").strip().lower()
+    if backend_norm not in ("auto",) and backend_norm not in VALID_BACKENDS:
+        return f"Invalid backend '{backend}'. Valid backends: {sorted(VALID_BACKENDS | {'auto'})}", "", "", "", Path("."), 0
     if cwd and str(cwd).strip():
         work_dir = Path(str(cwd).strip()).expanduser()
         if not work_dir.is_dir():
@@ -2775,6 +2818,9 @@ async def local_subagent_spawn(
     max_children: int = DEFAULT_MAX_CHILDREN,
     max_waves: int = DEFAULT_MAX_WAVES,
     exclude_card_ids: Optional[List[str]] = None,
+    subagent_model: str = "auto",
+    subagent_effort: str = "auto",
+    subagent_backend: str = "auto",
 ) -> types.CallToolResult:
     t0 = time.perf_counter()
     err, task_s, role_norm, backend_norm, work_dir, t_clamped = _validate_spawn_args(
@@ -2824,6 +2870,9 @@ async def local_subagent_spawn(
             max_children=max_children,
             max_waves=max_waves,
             exclude_card_ids=exclude_card_ids,
+            subagent_model=subagent_model,
+            subagent_effort=subagent_effort,
+            subagent_backend=subagent_backend,
         )
     except ValueError as vexc:
         return types.CallToolResult(
@@ -2845,6 +2894,9 @@ async def local_subagent_spawn(
         "card_id": j.get("card_id", j["model"]),
         "backend": j["backend"],
         "topology": j.get("topology"),
+        "subagent_model": j.get("subagent_model", "auto"),
+        "subagent_effort": j.get("subagent_effort", "auto"),
+        "subagent_backend": j.get("subagent_backend", "auto"),
         "gestalt_included": bool(j.get("gestalt_included")),
         "model": j["model"],
         "model_id": j["model_id"],
@@ -2859,7 +2911,7 @@ async def local_subagent_spawn(
         "log_path": j["log_path"],
         "session_path": j["session_path"],
         "spawn_ms": spawn_ms,
-        "cloud_quota_cost": "$0 (100% local LAN)" if backend_norm in ("pi", "omp", "agy-sdk") else f"external/handoff ({backend_norm})",
+        "cloud_quota_cost": "$0 (100% local LAN)" if j["backend"] in ("pi", "omp", "agy-sdk") else f"external/handoff ({j['backend']})",
     }
     summary = (
         f"Spawned `{j['job_id']}` (`status={j['status']}`) | role=`{j['role']}` mode=`{out['mode']}` "
@@ -2982,7 +3034,7 @@ async def local_subagent_fanout(
     concurrency: int = 4,
     default_model: str = "auto",
     default_effort: str = "auto",
-    default_backend: str = "pi",
+    default_backend: str = "auto",
     verify: bool = False,
     wait: bool = False,
     timeout_s: Optional[int] = None,
@@ -3040,7 +3092,7 @@ async def local_subagent_fanout(
         err, task_s, role_norm, backend_norm, work_dir, t_clamped = _validate_spawn_args(
             str(item.get("task") or ""),
             str(item.get("role") or "implementer"),
-            str(item.get("backend") or default_backend or "pi"),
+            str(item.get("backend") or default_backend or "auto"),
             item.get("cwd"),
             int(item_to) if item_to is not None else None,
         )
@@ -3598,6 +3650,9 @@ async def local_swarm_orchestrate(
     model: str = "auto",
     effort: str = "auto",
     backend: str = "pi",
+    subagent_model: str = "auto",
+    subagent_effort: str = "auto",
+    subagent_backend: str = "auto",
     max_depth: int = DEFAULT_MAX_DEPTH,
     max_children: int = DEFAULT_MAX_CHILDREN,
     max_waves: int = DEFAULT_MAX_WAVES,
@@ -3616,6 +3671,9 @@ async def local_swarm_orchestrate(
         model=model,
         effort=effort,
         backend=backend,
+        subagent_model=subagent_model,
+        subagent_effort=subagent_effort,
+        subagent_backend=subagent_backend,
         cwd=cwd,
         files=files,
         read_only=False,

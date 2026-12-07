@@ -10051,9 +10051,21 @@ def _handle_standalone_mcp_tool(name: str, args: dict[str, Any], engine: Any) ->
             cmd.extend(["--job-id", str(a["job_id"])])
         cmd.extend(["--limit", str(int(a.get("limit") or 25))])
     elif nm == "local_subagent_spawn":
-        cmd.extend(["spawn", "--task", str(a.get("task") or ""), "--role", str(a.get("role") or "general"), "--mode", str(a.get("mode") or "single"), "--model", str(a.get("model") or "auto"), "--effort", str(a.get("effort") or "auto"), "--backend", str(a.get("backend") or "pi"), "--cwd", str(a.get("cwd") or str(Path.home())), "--timeout", str(int(a.get("timeout_s") or 600))])
+        cmd.extend(["spawn", "--task", str(a.get("task") or ""), "--role", str(a.get("role") or "general"), "--mode", str(a.get("mode") or "auto"), "--model", str(a.get("model") or "auto"), "--effort", str(a.get("effort") or "auto"), "--backend", str(a.get("backend") or "auto"), "--cwd", str(a.get("cwd") or str(Path.home())), "--timeout", str(int(a.get("timeout_s") or 600))])
         if a.get("topology"):
             cmd.extend(["--topology", str(a["topology"])])
+        if a.get("subagent_model"):
+            cmd.extend(["--subagent-model", str(a["subagent_model"])])
+        if a.get("subagent_effort"):
+            cmd.extend(["--subagent-effort", str(a["subagent_effort"])])
+        if a.get("subagent_backend"):
+            cmd.extend(["--subagent-backend", str(a["subagent_backend"])])
+        if a.get("max_children") is not None:
+            cmd.extend(["--max-children", str(int(a["max_children"]))])
+        if a.get("max_waves") is not None:
+            cmd.extend(["--max-waves", str(int(a["max_waves"]))])
+        if a.get("max_depth") is not None:
+            cmd.extend(["--max-depth", str(int(a["max_depth"]))])
         if a.get("parent_job_id"):
             cmd.extend(["--parent-job-id", str(a["parent_job_id"])])
         if a.get("parent_lane"):
@@ -10064,6 +10076,30 @@ def _handle_standalone_mcp_tool(name: str, args: dict[str, Any], engine: Any) ->
             cmd.extend(["--done-check", str(a["done_check"])])
     elif nm == "local_swarm_orchestrate":
         cmd.extend(["orchestrate", "--objective", str(a.get("objective") or ""), "--topology", str(a.get("topology") or "multi_card_spread"), "--model", str(a.get("model") or "auto"), "--effort", str(a.get("effort") or "auto"), "--backend", str(a.get("backend") or "pi"), "--cwd", str(a.get("cwd") or str(Path.home())), "--timeout", str(int(a.get("timeout_s") or 900))])
+        if a.get("subagent_model"):
+            cmd.extend(["--subagent-model", str(a["subagent_model"])])
+        if a.get("subagent_effort"):
+            cmd.extend(["--subagent-effort", str(a["subagent_effort"])])
+        if a.get("subagent_backend"):
+            cmd.extend(["--subagent-backend", str(a["subagent_backend"])])
+        if a.get("max_children") is not None:
+            cmd.extend(["--max-children", str(int(a["max_children"]))])
+        if a.get("max_waves") is not None:
+            cmd.extend(["--max-waves", str(int(a["max_waves"]))])
+        if a.get("max_depth") is not None:
+            cmd.extend(["--max-depth", str(int(a["max_depth"]))])
+        if a.get("done_check"):
+            cmd.extend(["--done-check", str(a["done_check"])])
+        if a.get("parent_lane"):
+            cmd.extend(["--parent-lane", str(a["parent_lane"])])
+        if a.get("verify"):
+            cmd.append("--verify")
+    elif nm == "local_subagent_fanout":
+        cmd.extend(["fanout", "--tasks-json", json.dumps(a.get("tasks") or []), "--concurrency", str(int(a.get("concurrency") or 0)), "--model", str(a.get("default_model") or "auto"), "--effort", str(a.get("default_effort") or "auto"), "--backend", str(a.get("default_backend") or "auto"), "--timeout", str(int(a.get("timeout_s") or 600))])
+        if a.get("topology"):
+            cmd.extend(["--topology", str(a["topology"])])
+        if a.get("parent_job_id"):
+            cmd.extend(["--parent-job-id", str(a["parent_job_id"])])
         if a.get("parent_lane"):
             cmd.extend(["--parent-lane", str(a["parent_lane"])])
         if a.get("verify"):

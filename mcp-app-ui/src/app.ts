@@ -764,8 +764,8 @@ let sidebarCollapsed = false;
 let standaloneCollapsed = false;
 let swarmRosterFilter = "all";
 let showAllThinking = false;
-type TopologyPreset = "qwen4-first" | "cooperative" | "hybrid-external";
-let topologyPreset: TopologyPreset = "qwen4-first";
+type TopologyPreset = "multi-card" | "qwen4-first" | "cooperative" | "qwen4-orch-fn-subs" | "hybrid-external" | "custom";
+let topologyPreset: TopologyPreset = "multi-card";
 let fastPollBusy = false;
 let fastPollTimer: number | null = null;
 
@@ -808,10 +808,16 @@ const fallbackThreads: FallbackThread[] = [];
 // Composer state
 let composerText = "";
 let composerMode: "reply" | "spawn_child" | "new_chat" = "new_chat";
+let compExecMode: "auto" | "orchestrate" | "single" = "auto";
 let compModel = "auto";
 let compEffort = "auto";
 let compBackend = "pi";
 let compRole = "coordinator";
+let compSubModel = "auto";
+let compSubEffort = "auto";
+let compSubBackend = "auto";
+let compMaxChildren = 16;
+let compVerify = false;
 let compCwd = "~";
 let caBaseUrl = "http://127.0.0.1:8014/v1";
 let caModel = "qwen4-35b-a3b";
@@ -831,13 +837,21 @@ let gestaltError = "";
 
 // Swarm modal state
 let swarmModalOpen = false;
+let swarmLaunchMode: "orchestrate" | "fanout" = "orchestrate";
+let swarmObjectiveText = "";
 let swarmTasksText =
   "Audit code quality, error handling, and security edge cases.\nCheck test coverage and identify missing unit/integration tests.\nReview performance bottlenecks and concurrency safety.";
+let swarmOrchModel = "auto";
+let swarmOrchEffort = "auto";
+let swarmOrchBackend = "pi";
 let swarmModel = "auto";
 let swarmEffort = "auto";
 let swarmBackend = "pi";
+let swarmSubBackend = "auto";
 let swarmRole = "reviewer";
 let swarmConcurrency = 4;
+let swarmMaxChildren = 16;
+let swarmMaxWaves = 6;
 let swarmCwd = "~";
 let swarmVerify = false;
 let swarmAttachCurrentParent = true;
@@ -1288,10 +1302,102 @@ async function testCascadeRoute(): Promise<void> {
   }
 }
 
-function topologyForBackend(): string {
-  if (topologyPreset === "cooperative") return "cooperative_dual";
-  if (topologyPreset === "hybrid-external") return "hybrid_external";
-  return "qwen4_primary";
+function isComposerOrchestrating(): boolean {
+  return compExecMode === "orchestrate" || (compExecMode === "auto" && (compRole === "orchestrator" || compRole === "coordinator"));
+}
+
+function topologyForBackend(preset: TopologyPreset = topologyPreset): string {
+  if (preset === "cooperative") return "cooperative_dual";
+  if (preset === "hybrid-external") return "hybrid_external";
+  if (preset === "qwen4-first") return "qwen4_primary";
+  return "multi_card_spread";
+}
+
+function applyTopologyPreset(preset: TopologyPreset, syncModal = true): void {
+  topologyPreset = preset;
+  if (preset === "cooperative") {
+    compModel = "flash-next";
+    compEffort = "medium";
+    compRole = "orchestrator";
+    compExecMode = "orchestrate";
+    compSubModel = "qwen4";
+    compSubEffort = "high";
+    compSubBackend = "pi";
+    if (syncModal) {
+      swarmOrchModel = "flash-next";
+      swarmOrchEffort = "medium";
+      swarmModel = "qwen4";
+      swarmEffort = "high";
+      swarmSubBackend = "pi";
+      swarmRole = "implementer";
+    }
+    showToast("Topology: Cooperative (FN 2M Orch → Q4 High Subs)");
+  } else if (preset === "qwen4-orch-fn-subs") {
+    compModel = "qwen4";
+    compEffort = "high";
+    compRole = "orchestrator";
+    compExecMode = "orchestrate";
+    compSubModel = "flash-next";
+    compSubEffort = "medium";
+    compSubBackend = "pi";
+    if (syncModal) {
+      swarmOrchModel = "qwen4";
+      swarmOrchEffort = "high";
+      swarmModel = "flash-next";
+      swarmEffort = "medium";
+      swarmSubBackend = "pi";
+      swarmRole = "explorer";
+    }
+    showToast("Topology: Qwen4 High Orch → FN 2M Subs");
+  } else if (preset === "qwen4-first") {
+    compModel = "qwen4";
+    compEffort = "high";
+    compRole = "orchestrator";
+    compExecMode = "orchestrate";
+    compSubModel = "qwen4";
+    compSubEffort = "high";
+    compSubBackend = "pi";
+    if (syncModal) {
+      swarmOrchModel = "qwen4";
+      swarmOrchEffort = "high";
+      swarmModel = "qwen4";
+      swarmEffort = "high";
+      swarmSubBackend = "pi";
+    }
+    showToast("Topology: Qwen4-First (Q4 High Orch → Q4 High Subs)");
+  } else if (preset === "hybrid-external") {
+    compModel = "auto";
+    compEffort = "high";
+    compRole = "orchestrator";
+    compExecMode = "orchestrate";
+    compSubModel = "qwen4";
+    compSubEffort = "high";
+    compSubBackend = "pi";
+    if (syncModal) {
+      swarmOrchModel = "auto";
+      swarmOrchEffort = "high";
+      swarmModel = "qwen4";
+      swarmEffort = "high";
+      swarmSubBackend = "pi";
+    }
+    showToast("Topology: Hybrid + External (Codex/Claude/Grok + Local Subs)");
+  } else if (preset === "multi-card") {
+    compModel = "auto";
+    compEffort = "auto";
+    compRole = "orchestrator";
+    compExecMode = "auto";
+    compSubModel = "auto";
+    compSubEffort = "auto";
+    compSubBackend = "auto";
+    if (syncModal) {
+      swarmOrchModel = "auto";
+      swarmOrchEffort = "auto";
+      swarmModel = "auto";
+      swarmEffort = "auto";
+      swarmSubBackend = "auto";
+    }
+    showToast("Topology: Multi-Card Spread (Auto Orch + Subs)");
+  }
 }
 
 function buildCustomApiSpec(): Record<string, unknown> | undefined {
@@ -1541,9 +1647,15 @@ async function handleSendComposer(): Promise<void> {
       const args: Record<string, unknown> = {
         task: prevPrompt,
         role: compRole,
+        mode: compExecMode,
         model: compBackend === "custom-api" ? caModel.trim() || "custom-model" : compModel,
         effort: compEffort,
         backend: compBackend,
+        subagent_model: compSubModel,
+        subagent_effort: compSubEffort,
+        subagent_backend: compSubBackend,
+        max_children: Math.max(1, Math.min(32, Number(compMaxChildren) || 16)),
+        verify: compVerify,
         topology: topologyForBackend(),
         include_gestalt: true,
         cwd: compCwd.trim() || "~",
@@ -1678,12 +1790,64 @@ async function handleStopThread(jobId: string): Promise<void> {
 }
 
 async function handleSpawnSwarmSubmit(): Promise<void> {
+  if (isSpawningSwarm) return;
+  if (swarmLaunchMode === "orchestrate") {
+    const obj = swarmObjectiveText.trim() || composerText.trim();
+    if (!obj) {
+      lastError = "Enter an objective for the Orchestrator + Subagents swarm.";
+      renderErrorBanner();
+      return;
+    }
+    isSpawningSwarm = true;
+    renderSwarmModal();
+    try {
+      const args: Record<string, unknown> = {
+        objective: obj,
+        cwd: swarmCwd.trim() || "~",
+        topology: topologyForBackend(),
+        model: swarmOrchBackend === "custom-api" ? caModel.trim() || "custom-model" : swarmOrchModel,
+        effort: swarmOrchEffort,
+        backend: swarmOrchBackend,
+        subagent_model: swarmSubBackend === "custom-api" ? caModel.trim() || "custom-model" : swarmModel,
+        subagent_effort: swarmEffort,
+        subagent_backend: swarmSubBackend,
+        max_children: Math.max(1, Math.min(32, Number(swarmMaxChildren) || 16)),
+        max_waves: Math.max(1, Math.min(12, Number(swarmMaxWaves) || 6)),
+        verify: swarmVerify,
+        wait: false,
+        include_gestalt: true,
+        timeout_s: 900,
+      };
+      if (swarmAttachCurrentParent && selectedThreadId && selectedSource === "agy") {
+        args.parent_lane = selectedDetail?.thread?.agy_lane_id || selectedThreadId;
+      }
+      const res = await callToolBounded("local_swarm_orchestrate", args);
+      const sc = (res?.structuredContent || {}) as Record<string, any>;
+      if (res?.isError || !sc?.job_id) {
+        lastError = String(sc?.error || "Orchestrator launch failed");
+        renderErrorBanner();
+      } else {
+        swarmModalOpen = false;
+        showToast(`Orchestrator ${sc.job_id} (${sc.model || swarmOrchModel} → subs ${sc.subagent_model || swarmModel})`);
+        await loadThreads(true);
+        selectThread("mcp", String(sc.job_id));
+      }
+    } catch (err) {
+      lastError = `Orchestrate failed: ${err instanceof Error ? err.message : String(err)}`;
+      renderErrorBanner();
+    } finally {
+      isSpawningSwarm = false;
+      renderSwarmModal();
+    }
+    return;
+  }
+
   const lines = swarmTasksText
     .split("\n")
     .map((s) => s.trim())
     .filter(Boolean)
     .slice(0, 32);
-  if (lines.length === 0 || isSpawningSwarm) return;
+  if (lines.length === 0) return;
   isSpawningSwarm = true;
   renderSwarmModal();
 
@@ -3652,6 +3816,34 @@ function renderComposerControls(): void {
     </div>
     <span style="color:var(--fg-muted)">Enter to send · Shift+Enter newline</span>`;
 
+  const lblModel = document.getElementById("lbl-comp-model");
+  if (lblModel) {
+    lblModel.textContent = isComposerOrchestrating() ? "Orch Model" : "Model";
+  }
+
+  const subRow = document.getElementById("subagent-selectors-row");
+  if (subRow) {
+    const showSub = isComposerOrchestrating() || topologyPreset === "custom";
+    subRow.style.display = showSub ? "flex" : "none";
+  }
+
+  const syncVal = (id: string, v: string) => {
+    const node = document.getElementById(id) as HTMLSelectElement | HTMLInputElement | null;
+    if (node && document.activeElement !== node && node.value !== v) node.value = v;
+  };
+  syncVal("sel-topology", topologyPreset);
+  syncVal("sel-exec-mode", compExecMode);
+  syncVal("sel-model", compModel);
+  syncVal("sel-effort", compEffort);
+  syncVal("sel-backend", compBackend);
+  syncVal("sel-role", compRole);
+  syncVal("sel-sub-model", compSubModel);
+  syncVal("sel-sub-effort", compSubEffort);
+  syncVal("sel-sub-backend", compSubBackend);
+  syncVal("sel-sub-max", String(compMaxChildren));
+  const chkVerify = document.getElementById("chk-comp-verify") as HTMLInputElement | null;
+  if (chkVerify) chkVerify.checked = compVerify;
+
   const caSlot = document.getElementById("custom-api-slot");
   if (caSlot) {
     if (compBackend === "custom-api") {
@@ -4046,68 +4238,153 @@ function renderSwarmModal(): void {
     return;
   }
   const hasParent = Boolean(selectedThreadId && rightSelection === "thread");
+  const modelOpts = ["auto", "qwen4", "flash-next", "cascade", "lfm3"];
+  const effortOpts = ["auto", "xhigh", "high", "medium", "low", "off"];
+  const backendOpts = ["pi", "omp", "agy-sdk", "codex", "grok", "claude", "custom-api"];
+  const subBackendOpts = ["auto", "pi", "omp", "agy-sdk", "codex", "grok", "claude", "custom-api"];
+  const topoOpts: Array<[TopologyPreset, string]> = [
+    ["multi-card", "Multi-Card Spread (Auto Orch + Subs)"],
+    ["qwen4-first", "Qwen4-First (Q4 High Orch → Q4 High Subs)"],
+    ["cooperative", "Cooperative (FN 2M Orch → Q4 High Subs)"],
+    ["qwen4-orch-fn-subs", "Qwen4 High Orch → FN 2M Subs"],
+    ["hybrid-external", "Hybrid + External (Codex/Claude/Grok + Local Subs)"],
+    ["custom", "Custom (Pick Orch + Subagents)"],
+  ];
+
+  const orchBodyHtml = `
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <label class="sel-group">Topology
+        <select id="sw-topology" class="sel-input">
+          ${topoOpts.map(([val, lbl]) => `<option value="${val}" ${topologyPreset === val ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+        </select>
+      </label>
+    </div>
+    <div class="field-col">
+      <span>Orchestrator Objective (splits across subagents automatically):</span>
+      <textarea id="swarm-obj-ta" class="modal-textarea" placeholder="Describe the multi-part goal for the autonomous orchestrator + its spawned subagents…">${esc(swarmObjectiveText)}</textarea>
+    </div>
+    <div class="swarm-section-box">
+      <div class="swarm-section-title">🧠 Orchestrator (Planner / Coordinator)</div>
+      <div class="modal-grid">
+        <label class="field-col">
+          Orch Model
+          <select id="sw-orch-model" class="sel-input">
+            ${modelOpts.map((m) => `<option value="${m}" ${swarmOrchModel === m ? "selected" : ""}>${m}</option>`).join("")}
+          </select>
+        </label>
+        <label class="field-col">
+          Orch Effort
+          <select id="sw-orch-effort" class="sel-input">
+            ${effortOpts.map((e) => `<option value="${e}" ${swarmOrchEffort === e ? "selected" : ""}>${e}</option>`).join("")}
+          </select>
+        </label>
+        <label class="field-col">
+          Orch Backend
+          <select id="sw-orch-backend" class="sel-input">
+            ${backendOpts.map((b) => `<option value="${b}" ${swarmOrchBackend === b ? "selected" : ""}>${b}</option>`).join("")}
+          </select>
+        </label>
+      </div>
+    </div>
+    <div class="swarm-section-box">
+      <div class="swarm-section-title">↳ Spawned Subagents (Worker Pool Defaults)</div>
+      <div class="modal-grid">
+        <label class="field-col">
+          Subagent Model
+          <select id="sw-model" class="sel-input">
+            ${modelOpts.map((m) => `<option value="${m}" ${swarmModel === m ? "selected" : ""}>${m}</option>`).join("")}
+          </select>
+        </label>
+        <label class="field-col">
+          Subagent Effort
+          <select id="sw-effort" class="sel-input">
+            ${effortOpts.map((e) => `<option value="${e}" ${swarmEffort === e ? "selected" : ""}>${e}</option>`).join("")}
+          </select>
+        </label>
+        <label class="field-col">
+          Subagent Backend
+          <select id="sw-sub-backend" class="sel-input">
+            ${subBackendOpts.map((b) => `<option value="${b}" ${swarmSubBackend === b ? "selected" : ""}>${b}</option>`).join("")}
+          </select>
+        </label>
+        <label class="field-col">
+          Max Subagents (1..32)
+          <input id="sw-max-children" type="number" min="1" max="32" class="sel-input" value="${esc(swarmMaxChildren)}" />
+        </label>
+        <label class="field-col">
+          Max Waves (1..12)
+          <input id="sw-max-waves" type="number" min="1" max="12" class="sel-input" value="${esc(swarmMaxWaves)}" />
+        </label>
+        <label class="field-col">
+          CWD
+          <input id="sw-cwd" type="text" class="sel-input mono" value="${esc(swarmCwd)}" />
+        </label>
+      </div>
+    </div>`;
+
+  const fanoutBodyHtml = `
+    <div style="display:flex;flex-wrap:wrap;gap:6px">
+      <button type="button" class="btn btn-sm" data-preset="review">Preset: Parallel Code Review (3x)</button>
+      <button type="button" class="btn btn-sm" data-preset="audit">Preset: Multi-File Audit (4x)</button>
+      <button type="button" class="btn btn-sm" data-preset="verify">Preset: Research + Verify (2x)</button>
+      <button type="button" class="btn btn-sm" data-preset="eight">Preset: 8-Way Workers (8x)</button>
+    </div>
+    <div class="field-col">
+      <span>Tasks (one task per line, 2..32 parallel workers):</span>
+      <textarea id="swarm-tasks-ta" class="modal-textarea">${esc(swarmTasksText)}</textarea>
+    </div>
+    <div class="modal-grid">
+      <label class="field-col">
+        Model
+        <select id="sw-model" class="sel-input">
+          ${modelOpts.map((m) => `<option value="${m}" ${swarmModel === m ? "selected" : ""}>${m}</option>`).join("")}
+        </select>
+      </label>
+      <label class="field-col">
+        Backend
+        <select id="sw-backend" class="sel-input">
+          ${backendOpts.map((b) => `<option value="${b}" ${swarmBackend === b ? "selected" : ""}>${b}</option>`).join("")}
+        </select>
+      </label>
+      <label class="field-col">
+        Role
+        <select id="sw-role" class="sel-input">
+          ${["reviewer", "explorer", "implementer", "verifier", "auditor", "researcher", "coordinator", "orchestrator"]
+            .map((r) => `<option value="${r}" ${swarmRole === r ? "selected" : ""}>${r}</option>`)
+            .join("")}
+        </select>
+      </label>
+      <label class="field-col">
+        Effort
+        <select id="sw-effort" class="sel-input">
+          ${effortOpts.map((e) => `<option value="${e}" ${swarmEffort === e ? "selected" : ""}>${e}</option>`).join("")}
+        </select>
+      </label>
+      <label class="field-col">
+        Concurrency (1..24)
+        <input id="sw-conc" type="number" min="1" max="24" class="sel-input" value="${esc(swarmConcurrency)}" />
+      </label>
+      <label class="field-col">
+        CWD
+        <input id="sw-cwd" type="text" class="sel-input mono" value="${esc(swarmCwd)}" />
+      </label>
+    </div>`;
+
   slot.innerHTML = `
     <div class="modal-backdrop" id="swarm-modal-backdrop">
       <div class="modal-card">
         <div class="modal-head">
-          <strong>⚡ Spawn Parallel Local Swarm (Up to 32 Tasks / 40 Local Slots)</strong>
+          <strong>⚡ Spawn Swarm (Orchestrator + Subagents / Parallel Workers)</strong>
           <button type="button" class="btn btn-sm" id="btn-close-swarm-modal">✕</button>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:6px">
-          <button type="button" class="btn btn-sm" data-preset="review">Preset: Parallel Code Review (3x)</button>
-          <button type="button" class="btn btn-sm" data-preset="audit">Preset: Multi-File Audit (4x)</button>
-          <button type="button" class="btn btn-sm" data-preset="verify">Preset: Research + Verify (2x)</button>
-          <button type="button" class="btn btn-sm" data-preset="eight">Preset: 8-Way Workers (8x)</button>
+          <button type="button" class="view-pill ${swarmLaunchMode === "orchestrate" ? "is-active" : ""}" data-swarm-launch-mode="orchestrate">🧠 Orchestrator + Subagents</button>
+          <button type="button" class="view-pill ${swarmLaunchMode === "fanout" ? "is-active" : ""}" data-swarm-launch-mode="fanout">⚡ Parallel Flat Workers (2..32)</button>
         </div>
-        <div class="field-col">
-          <span>Tasks (one task per line, 2..32 workers):</span>
-          <textarea id="swarm-tasks-ta" class="modal-textarea">${esc(swarmTasksText)}</textarea>
-        </div>
-        <div class="modal-grid">
-          <label class="field-col">
-            Model
-            <select id="sw-model" class="sel-input">
-              ${["auto", "qwen4", "flash-next", "lfm3"]
-                .map((m) => `<option value="${m}" ${swarmModel === m ? "selected" : ""}>${m}</option>`)
-                .join("")}
-            </select>
-          </label>
-          <label class="field-col">
-            Backend
-            <select id="sw-backend" class="sel-input">
-              ${["pi", "omp", "agy-sdk", "codex", "grok", "claude", "custom-api"]
-                .map((b) => `<option value="${b}" ${swarmBackend === b ? "selected" : ""}>${b}</option>`)
-                .join("")}
-            </select>
-          </label>
-          <label class="field-col">
-            Role
-            <select id="sw-role" class="sel-input">
-              ${["reviewer", "explorer", "implementer", "verifier", "auditor", "researcher", "coordinator", "orchestrator"]
-                .map((r) => `<option value="${r}" ${swarmRole === r ? "selected" : ""}>${r}</option>`)
-                .join("")}
-            </select>
-          </label>
-          <label class="field-col">
-            Effort
-            <select id="sw-effort" class="sel-input">
-              ${["auto", "high", "medium", "low", "off"]
-                .map((e) => `<option value="${e}" ${swarmEffort === e ? "selected" : ""}>${e}</option>`)
-                .join("")}
-            </select>
-          </label>
-          <label class="field-col">
-            Concurrency (1..24)
-            <input id="sw-conc" type="number" min="1" max="24" class="sel-input" value="${esc(swarmConcurrency)}" />
-          </label>
-          <label class="field-col">
-            CWD
-            <input id="sw-cwd" type="text" class="sel-input mono" value="${esc(swarmCwd)}" />
-          </label>
-        </div>
+        ${swarmLaunchMode === "orchestrate" ? orchBodyHtml : fanoutBodyHtml}
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
           <div style="display:flex;gap:12px;font-size:11.5px;color:var(--fg-secondary)">
-            <label><input id="sw-verify" type="checkbox" ${swarmVerify ? "checked" : ""} /> Two-stage verifier</label>
+            <label><input id="sw-verify" type="checkbox" ${swarmVerify ? "checked" : ""} /> Two-stage cross-card verifier</label>
             ${
               hasParent
                 ? `<label><input id="sw-parent" type="checkbox" ${swarmAttachCurrentParent ? "checked" : ""} /> Attach under <code>${esc(selectedThreadId.slice(0, 12))}</code></label>`
@@ -4117,7 +4394,7 @@ function renderSwarmModal(): void {
           <div style="display:flex;gap:8px">
             <button type="button" class="btn" id="btn-cancel-swarm-modal">Cancel</button>
             <button type="button" class="btn btn-primary" id="btn-launch-swarm" ${isSpawningSwarm ? "disabled" : ""}>
-              ${isSpawningSwarm ? "Launching…" : "⚡ Launch Swarm"}
+              ${isSpawningSwarm ? "Launching…" : swarmLaunchMode === "orchestrate" ? "🧠 Launch Orchestrator + Subagents" : "⚡ Launch Parallel Swarm"}
             </button>
           </div>
         </div>
@@ -4187,13 +4464,23 @@ function renderAll(): void {
               <div id="custom-api-slot" style="display:none"></div>
               <div class="composer-selectors">
                 <label class="sel-group">Topology
-                  <select id="sel-topology" class="sel-input" title="Dual-GPU routing topology preset">
-                    <option value="qwen4-first">Qwen4-First (High)</option>
-                    <option value="cooperative">Cooperative (FN 2M Orch → Q4 Workers)</option>
-                    <option value="hybrid-external">Hybrid + External (Codex/Grok/API)</option>
+                  <select id="sel-topology" class="sel-input" title="Dual-GPU / Multi-card routing topology preset">
+                    <option value="multi-card">Multi-Card Spread (Auto Orch + Subs)</option>
+                    <option value="qwen4-first">Qwen4-First (Q4 High Orch → Q4 High Subs)</option>
+                    <option value="cooperative">Cooperative (FN 2M Orch → Q4 High Subs)</option>
+                    <option value="qwen4-orch-fn-subs">Qwen4 High Orch → FN 2M Subs</option>
+                    <option value="hybrid-external">Hybrid + External (Codex/Claude/Grok + Local Subs)</option>
+                    <option value="custom">Custom (Pick Orch + Subagents)</option>
                   </select>
                 </label>
-                <label class="sel-group">Model
+                <label class="sel-group">Mode
+                  <select id="sel-exec-mode" class="sel-input" title="Execution mode">
+                    <option value="auto">auto (by role)</option>
+                    <option value="orchestrate">orchestrate (Orch + Subs)</option>
+                    <option value="single">single (1 agent)</option>
+                  </select>
+                </label>
+                <label class="sel-group"><span id="lbl-comp-model">Orch Model</span>
                   <select id="sel-model" class="sel-input">
                     <option value="auto">auto (Qwen4→FN)</option>
                     <option value="qwen4">qwen4 (:8014)</option>
@@ -4205,6 +4492,7 @@ function renderAll(): void {
                 <label class="sel-group">Effort
                   <select id="sel-effort" class="sel-input">
                     <option value="auto">auto</option>
+                    <option value="xhigh">xhigh</option>
                     <option value="high">high</option>
                     <option value="medium">medium</option>
                     <option value="low">low</option>
@@ -4236,6 +4524,46 @@ function renderAll(): void {
                 </label>
                 <label class="sel-group">CWD
                   <input id="sel-cwd" type="text" class="sel-cwd" value="${esc(compCwd)}" />
+                </label>
+              </div>
+              <div class="subagent-selectors" id="subagent-selectors-row">
+                <span class="sub-row-badge">↳ Subagents</span>
+                <label class="sel-group">Model
+                  <select id="sel-sub-model" class="sel-input" title="Model inherited by spawned child subagents">
+                    <option value="auto">auto (Balanced)</option>
+                    <option value="qwen4">qwen4 (:8014)</option>
+                    <option value="flash-next">flash-next (:8012)</option>
+                    <option value="cascade">cascade</option>
+                    <option value="lfm3">lfm3 (:8113)</option>
+                  </select>
+                </label>
+                <label class="sel-group">Effort
+                  <select id="sel-sub-effort" class="sel-input" title="Effort inherited by spawned child subagents">
+                    <option value="auto">auto</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="high">high</option>
+                    <option value="medium">medium</option>
+                    <option value="low">low</option>
+                    <option value="off">off</option>
+                  </select>
+                </label>
+                <label class="sel-group">Backend
+                  <select id="sel-sub-backend" class="sel-input" title="Backend inherited by spawned child subagents">
+                    <option value="auto">auto (inherit)</option>
+                    <option value="pi">pi</option>
+                    <option value="omp">omp</option>
+                    <option value="agy-sdk">agy-sdk</option>
+                    <option value="codex">codex</option>
+                    <option value="grok">grok</option>
+                    <option value="claude">claude</option>
+                    <option value="custom-api">custom-api</option>
+                  </select>
+                </label>
+                <label class="sel-group">Max Subs
+                  <input id="sel-sub-max" type="number" min="1" max="32" class="sel-input" style="width:52px" value="${esc(compMaxChildren)}" />
+                </label>
+                <label class="sel-group" style="cursor:pointer">
+                  <input id="chk-comp-verify" type="checkbox" ${compVerify ? "checked" : ""} /> Cross-Card Verify
                 </label>
               </div>
             </div>
@@ -4488,6 +4816,16 @@ function bindGlobalEvents(): void {
       return;
     }
 
+    const launchModeBtn = target.closest("[data-swarm-launch-mode]") as HTMLElement | null;
+    if (launchModeBtn) {
+      const lm = launchModeBtn.getAttribute("data-swarm-launch-mode") as "orchestrate" | "fanout" | null;
+      if (lm) {
+        swarmLaunchMode = lm;
+        renderSwarmModal();
+      }
+      return;
+    }
+
     const presetBtn = target.closest("[data-preset]") as HTMLElement | null;
     if (presetBtn) {
       const p = presetBtn.getAttribute("data-preset");
@@ -4564,6 +4902,9 @@ function bindGlobalEvents(): void {
         selectConsolidated();
         break;
       case "btn-open-swarm":
+        if (!swarmObjectiveText.trim() && composerText.trim()) {
+          swarmObjectiveText = composerText.trim();
+        }
         swarmModalOpen = true;
         renderSwarmModal();
         break;
@@ -4631,10 +4972,18 @@ function bindGlobalEvents(): void {
       compCwd = (t as HTMLInputElement).value;
     } else if (t.id === "route-prompt") {
       routePromptText = (t as HTMLTextAreaElement).value;
+    } else if (t.id === "swarm-obj-ta") {
+      swarmObjectiveText = (t as HTMLTextAreaElement).value;
     } else if (t.id === "swarm-tasks-ta") {
       swarmTasksText = (t as HTMLTextAreaElement).value;
     } else if (t.id === "sw-conc") {
       swarmConcurrency = Number((t as HTMLInputElement).value) || 4;
+    } else if (t.id === "sw-max-children") {
+      swarmMaxChildren = Math.max(1, Math.min(32, Number((t as HTMLInputElement).value) || 16));
+    } else if (t.id === "sw-max-waves") {
+      swarmMaxWaves = Math.max(1, Math.min(12, Number((t as HTMLInputElement).value) || 6));
+    } else if (t.id === "sel-sub-max") {
+      compMaxChildren = Math.max(1, Math.min(32, Number((t as HTMLInputElement).value) || 16));
     } else if (t.id === "sw-cwd") {
       swarmCwd = (t as HTMLInputElement).value;
     } else if (t.id === "ca-base-url") {
@@ -4653,44 +5002,43 @@ function bindGlobalEvents(): void {
   root.addEventListener("change", (ev) => {
     const t = ev.target as HTMLElement | null;
     if (!t) return;
-    if (t.id === "sel-topology") {
-      topologyPreset = (t as HTMLSelectElement).value as TopologyPreset;
-      if (topologyPreset === "cooperative") {
-        compModel = "flash-next";
-        compEffort = "medium";
-        compRole = "coordinator";
-        swarmModel = "qwen4";
-        swarmEffort = "high";
-        swarmRole = "implementer";
-        showToast("Topology: Cooperative (FN 2M Orch → Q4 Workers)");
-      } else if (topologyPreset === "hybrid-external") {
-        compModel = "auto";
-        compEffort = "high";
-        compRole = "orchestrator";
-        swarmModel = "auto";
-        swarmEffort = "high";
-        showToast("Topology: Hybrid + External (Codex/Grok/API)");
-      } else {
-        compModel = "auto";
-        compEffort = "auto";
-        compRole = "coordinator";
-        swarmModel = "auto";
-        swarmEffort = "auto";
-        showToast("Topology: Qwen4-First (High)");
-      }
-      const sm = document.getElementById("sel-model") as HTMLSelectElement | null;
-      const se = document.getElementById("sel-effort") as HTMLSelectElement | null;
-      const sr = document.getElementById("sel-role") as HTMLSelectElement | null;
-      if (sm) sm.value = compModel;
-      if (se) se.value = compEffort;
-      if (sr) sr.value = compRole;
-    } else if (t.id === "sel-model") compModel = (t as HTMLSelectElement).value;
-    else if (t.id === "sel-effort") compEffort = (t as HTMLSelectElement).value;
-    else if (t.id === "sel-backend") {
+    if (t.id === "sel-topology" || t.id === "sw-topology") {
+      const preset = (t as HTMLSelectElement).value as TopologyPreset;
+      applyTopologyPreset(preset, true);
+      renderComposerControls();
+      if (swarmModalOpen) renderSwarmModal();
+    } else if (t.id === "sel-exec-mode") {
+      compExecMode = (t as HTMLSelectElement).value as "auto" | "orchestrate" | "single";
+      renderComposerControls();
+    } else if (t.id === "sel-model") {
+      compModel = (t as HTMLSelectElement).value;
+      topologyPreset = "custom";
+      renderComposerControls();
+    } else if (t.id === "sel-effort") {
+      compEffort = (t as HTMLSelectElement).value;
+      topologyPreset = "custom";
+      renderComposerControls();
+    } else if (t.id === "sel-backend") {
       compBackend = (t as HTMLSelectElement).value;
       renderComposerControls();
-    } else if (t.id === "sel-role") compRole = (t as HTMLSelectElement).value;
-    else if (t.id === "ca-protocol") {
+    } else if (t.id === "sel-role") {
+      compRole = (t as HTMLSelectElement).value;
+      renderComposerControls();
+    } else if (t.id === "sel-sub-model") {
+      compSubModel = (t as HTMLSelectElement).value;
+      topologyPreset = "custom";
+      renderComposerControls();
+    } else if (t.id === "sel-sub-effort") {
+      compSubEffort = (t as HTMLSelectElement).value;
+      topologyPreset = "custom";
+      renderComposerControls();
+    } else if (t.id === "sel-sub-backend") {
+      compSubBackend = (t as HTMLSelectElement).value;
+      topologyPreset = "custom";
+      renderComposerControls();
+    } else if (t.id === "chk-comp-verify") {
+      compVerify = (t as HTMLInputElement).checked;
+    } else if (t.id === "ca-protocol") {
       caProtocol = (t as HTMLSelectElement).value as "openai" | "anthropic";
     } else if (t.id === "ca-auth-mode") {
       caAuthMode = (t as HTMLSelectElement).value as "local_lan_no_auth" | "api_key_env" | "orchee_secret_name";
@@ -4701,8 +5049,12 @@ function bindGlobalEvents(): void {
       gestaltLaneId = (t as HTMLSelectElement).value;
       void refreshGestalt(false);
     } else if (t.id === "sel-autostream") autoStreamMode = (t as HTMLSelectElement).value as AutoStreamMode;
+    else if (t.id === "sw-orch-model") swarmOrchModel = (t as HTMLSelectElement).value;
+    else if (t.id === "sw-orch-effort") swarmOrchEffort = (t as HTMLSelectElement).value;
+    else if (t.id === "sw-orch-backend") swarmOrchBackend = (t as HTMLSelectElement).value;
     else if (t.id === "sw-model") swarmModel = (t as HTMLSelectElement).value;
     else if (t.id === "sw-backend") swarmBackend = (t as HTMLSelectElement).value;
+    else if (t.id === "sw-sub-backend") swarmSubBackend = (t as HTMLSelectElement).value;
     else if (t.id === "sw-role") swarmRole = (t as HTMLSelectElement).value;
     else if (t.id === "sw-effort") swarmEffort = (t as HTMLSelectElement).value;
     else if (t.id === "sw-verify") swarmVerify = (t as HTMLInputElement).checked;

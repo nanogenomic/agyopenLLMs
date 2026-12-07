@@ -404,6 +404,9 @@ async def _dispatch(args: argparse.Namespace) -> int:
             exclude_card_ids=list(args.exclude_card or []) or None,
             topology=args.topology,
             include_gestalt=args.include_gestalt,
+            subagent_model=args.subagent_model,
+            subagent_effort=args.subagent_effort,
+            subagent_backend=args.subagent_backend,
         )
         return _print_result(res, args.json)
 
@@ -417,6 +420,9 @@ async def _dispatch(args: argparse.Namespace) -> int:
             model=args.model,
             effort=args.effort,
             backend=args.backend,
+            subagent_model=args.subagent_model,
+            subagent_effort=args.subagent_effort,
+            subagent_backend=args.subagent_backend,
             max_depth=args.max_depth,
             max_children=args.max_children,
             max_waves=args.max_waves,
@@ -551,7 +557,10 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--mode", default="auto", choices=mode_choices, help="Execution mode: single (leaf worker) or orchestrate (spawns focused children & keeps going)")
     ps.add_argument("--model", default="auto")
     ps.add_argument("--effort", default="auto")
-    ps.add_argument("--backend", default="pi")
+    ps.add_argument("--backend", default="auto")
+    ps.add_argument("--subagent-model", default="auto", help="Default model inherited by child subagents when this agent orchestrates")
+    ps.add_argument("--subagent-effort", default="auto", help="Default effort inherited by child subagents when this agent orchestrates")
+    ps.add_argument("--subagent-backend", default="auto", help="Default backend inherited by child subagents when this agent orchestrates")
     ps.add_argument("--cwd", default="")
     ps.add_argument("--file", action="append", default=[])
     ps.add_argument("--read-only", dest="read_only", action="store_true", default=None)
@@ -577,6 +586,9 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument("--model", default="auto")
     po.add_argument("--effort", default="auto")
     po.add_argument("--backend", default="pi")
+    po.add_argument("--subagent-model", default="auto", help="Default model inherited by spawned child subagents")
+    po.add_argument("--subagent-effort", default="auto", help="Default effort inherited by spawned child subagents")
+    po.add_argument("--subagent-backend", default="auto", help="Default backend inherited by spawned child subagents")
     po.add_argument("--cwd", default="")
     po.add_argument("--file", action="append", default=[])
     po.add_argument("--verify", action="store_true", default=False)
@@ -595,7 +607,7 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--concurrency", type=int, default=0, help="0 = auto-size from live healthy multi-card headroom")
     pf.add_argument("--model", default="auto")
     pf.add_argument("--effort", default="auto")
-    pf.add_argument("--backend", default="pi")
+    pf.add_argument("--backend", default="auto")
     pf.add_argument("--verify", action="store_true", default=False)
     pf.add_argument("--wait", action="store_true", default=False)
     pf.add_argument("--parent-job-id", default=None)

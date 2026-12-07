@@ -247,3 +247,173 @@ def test_mcp_server_valid_sources_timeouts_and_mtime_reload(tmp_path: Path, monk
     mod_b = srv._load_local_swarm_ui_mod()
     assert mod_b is not mod_a
     assert mod_b.MARKER_VERSION == 2
+
+
+def test_orchestrator_subagent_defaults_inheritance_and_cli_flags(tmp_path: Path, monkeypatch):
+    import server as srv
+    import orchestrator_engine as oe
+
+    # Isolate state dirs to tmp_path so no live jobs.json is touched
+    monkeypatch.setattr(srv, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(srv, "LOGS_DIR", tmp_path / "state" / "logs")
+    monkeypatch.setattr(srv, "SPECS_DIR", tmp_path / "state" / "specs")
+    monkeypatch.setattr(srv, "SESSIONS_DIR", tmp_path / "state" / "sessions")
+    monkeypatch.setattr(srv, "JOBS_PATH", tmp_path / "state" / "jobs.json")
+    monkeypatch.setattr(srv, "JOBS_LOCK_PATH", tmp_path / "state" / "jobs.lock")
+    monkeypatch.setattr(srv, "COMPLETIONS_LOG_PATH", tmp_path / "state" / "completions.jsonl")
+    monkeypatch.setattr(srv, "COMPLETIONS_LOCK_PATH", tmp_path / "state" / ".completions.lock")
+    monkeypatch.setattr(srv, "AGY_INBOX_PATH", tmp_path / "state" / "INBOX.md")
+
+    fake_snap = {
+        "engines": [
+            {
+                "id": "gpu1-qwen4",
+                "card_id": "gpu1-qwen4",
+                "alias": "qwen4",
+                "pi_provider": "gpu1",
+                "tier": "tier2",
+                "base_url": "http://127.0.0.1:8014/v1",
+                "primary_model": "qwen4-35b-a3b",
+                "models": ["qwen4-35b-a3b"],
+                "default_ctx": 1048576,
+                "max_slots": 32,
+                "capabilities": ["reasoning", "coding", "fast_scout", "orchestrate", "tools"],
+                "up": True,
+                "optional": False,
+                "metrics": {"running_reqs": 0, "queued_reqs": 0, "kv_usage_pct": 5.0, "gen_throughput_tok_s": 900.0},
+            },
+            {
+                "id": "gpu2-flash-next",
+                "card_id": "gpu2-flash-next",
+                "alias": "flash-next",
+                "pi_provider": "gpu2",
+                "tier": "tier3",
+                "base_url": "http://127.0.0.1:8012/v1",
+                "primary_model": "qwen38-flash-next",
+                "models": ["qwen38-flash-next"],
+                "default_ctx": 2097152,
+                "max_slots": 8,
+                "capabilities": ["reasoning", "long_ctx", "vision", "orchestrate", "tools"],
+                "up": True,
+                "optional": False,
+                "metrics": {"running_reqs": 0, "queued_reqs": 0, "kv_usage_pct": 5.0, "gen_throughput_tok_s": 400.0},
+            },
+        ],
+        "fleet_budget": {"cards": [], "recommended_concurrency": 8},
+    }
+
+    # 1. Spawn orchestrator (qwen4 / high) configured with subagent defaults (flash-next / medium / omp)
+    orch = srv._spawn_job_record_and_spec(
+        task="Coordinate multi-file audit",
+        role="orchestrator",
+        model="qwen4",
+        effort="high",
+        backend="pi",
+        cwd=str(tmp_path),
+        files=None,
+        read_only=None,
+        verify=False,
+        session_id=None,
+        timeout_s=600,
+        launch_detached=False,
+        probe_snapshot=fake_snap,
+        topology="qwen4-orch-fn-subs",
+        include_gestalt=False,
+        mode="orchestrate",
+        subagent_model="flash-next",
+        subagent_effort="medium",
+        subagent_backend="omp",
+    )
+    ojob = orch["job"]
+    assert ojob["subagent_model"] == "flash-next"
+    assert ojob["subagent_effort"] == "medium"
+    assert ojob["subagent_backend"] == "omp"
+    assert "Configured child subagent defaults: model=`flash-next`, effort=`medium`, backend=`omp`" in orch["spec"]["prompt"]
+
+    # 2. Spawn child with model="auto", effort="auto", backend="auto" -> inherits flash-next / medium / omp
+    child_inherit = srv._spawn_job_record_and_spec(
+        task="Inspect log directory",
+        role="explorer",
+        model="auto",
+        effort="auto",
+        backend="auto",
+        cwd=str(tmp_path),
+        files=None,
+        read_only=None,
+        verify=False,
+        session_id=None,
+        timeout_s=300,
+        parent_job_id=ojob["job_id"],
+        launch_detached=False,
+        probe_snapshot=fake_snap,
+        topology="multi_card_spread",
+        include_gestalt=False,
+    )
+    assert child_inherit["job"]["model"] == "flash-next"
+    assert child_inherit["job"]["effort"] == "medium"
+    assert child_inherit["job"]["backend"] == "omp"
+
+    # 3. Explicit child override stays respected
+    child_override = srv._spawn_job_record_and_spec(
+        task="Patch Python file",
+        role="implementer",
+        model="qwen4",
+        effort="high",
+        backend="pi",
+        cwd=str(tmp_path),
+        files=None,
+        read_only=None,
+        verify=False,
+        session_id=None,
+        timeout_s=300,
+        parent_job_id=ojob["job_id"],
+        launch_detached=False,
+        probe_snapshot=fake_snap,
+        topology="multi_card_spread",
+        include_gestalt=False,
+    )
+    assert child_override["job"]["model"] == "qwen4"
+    assert child_override["job"]["effort"] == "high"
+    assert child_override["job"]["backend"] == "pi"
+
+    # 4. Verify CLI --subagent-* flags and standalone bridge forwarding
+    ctl = REPO_ROOT / "mcp-server" / "bin" / "local-subagent-ctl"
+    for subcmd in ("orchestrate", "spawn"):
+        hp = subprocess.run([sys.executable, str(ctl), subcmd, "--help"], capture_output=True, text=True, check=False)
+        assert hp.returncode == 0
+        assert "--subagent-model" in hp.stdout
+        assert "--subagent-effort" in hp.stdout
+        assert "--subagent-backend" in hp.stdout
+
+    v = _load_viewer_module()
+    captured_cmds = []
+    monkeypatch.setattr(v, "_resolve_swarm_ctl_bin", lambda: str(ctl))
+    monkeypatch.setattr(
+        v.subprocess,
+        "run",
+        lambda cmd, **kw: captured_cmds.append(cmd) or types.SimpleNamespace(returncode=0, stdout='{"ok": true, "job_id": "sub-test"}', stderr=""),
+    )
+    v._handle_standalone_mcp_tool(
+        "local_swarm_orchestrate",
+        {
+            "objective": "Test goal",
+            "topology": "multi_card_spread",
+            "model": "qwen4",
+            "effort": "high",
+            "backend": "pi",
+            "subagent_model": "flash-next",
+            "subagent_effort": "medium",
+            "subagent_backend": "omp",
+            "max_children": 12,
+            "max_waves": 4,
+        },
+        types.SimpleNamespace(get_state=lambda: {"engines": []}),
+    )
+    assert captured_cmds and "--subagent-model" in captured_cmds[0]
+    assert "flash-next" in captured_cmds[0] and "omp" in captured_cmds[0]
+
+    # Verify protocol block helper directly when all auto -> omits redundant policy line
+    blk = oe.build_orchestrator_protocol_block(
+        job_id="sub-123", parent_lane="lane-1", depth=0, max_depth=2, max_children=8, max_waves=4, topology="multi_card_spread"
+    )
+    assert "Configured child subagent defaults" not in blk

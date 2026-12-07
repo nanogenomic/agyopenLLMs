@@ -337,6 +337,9 @@ def build_orchestrator_protocol_block(
     max_waves: int,
     topology: str,
     fleet_budget: Optional[Dict[str, Any]] = None,
+    subagent_model: str = "auto",
+    subagent_effort: str = "auto",
+    subagent_backend: str = "auto",
     cli_bin: str = "$HOME/.local/bin/local-subagent-ctl",
 ) -> str:
     """Generate concise, actionable multi-wave orchestration instructions for `mode="orchestrate"`."""
@@ -350,11 +353,20 @@ def build_orchestrator_protocol_block(
     else:
         card_desc = "multi-card auto-discovery active"
 
+    sub_policy_line = ""
+    if any(str(x or "auto").strip().lower() not in ("", "auto") for x in (subagent_model, subagent_effort, subagent_backend)):
+        sub_policy_line = (
+            f"Configured child subagent defaults: model=`{subagent_model}`, "
+            f"effort=`{subagent_effort}`, backend=`{subagent_backend}` "
+            "(automatically inherited by spawned subagents unless you explicitly override them per task).\n"
+        )
+
     return (
         "=== RECURSIVE MULTI-CARD ORCHESTRATION MODE ===\n"
         f"You are running in `mode=orchestrate` (job_id=`{job_id}`, depth={depth}/{max_depth}, "
         f"max_children={max_children}, max_waves={max_waves}, topology=`{topology}`).\n"
         f"Live healthy GPU cards: {card_desc}.\n"
+        f"{sub_policy_line}"
         "You MUST NOT try to do all multi-part exploration/implementation/verification solo in one flat turn.\n"
         "Instead, drive a multi-turn, multi-wave workflow and KEEP GOING until the objective is verified:\n"
         "1. INTERLEAVED THINK-WHILE-RUNNING DISPATCH (WAVE 1): Do NOT think for 30K tokens before delegating, and do NOT block synchronously on `--wait` when you have independent reasoning or synthesis to do!\n"
