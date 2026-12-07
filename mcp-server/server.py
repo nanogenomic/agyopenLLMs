@@ -4294,6 +4294,7 @@ def _fetch_thread_detail_sync(source: str, thread_id: str, limit: int) -> Dict[s
         "swarm_info": payload.get("swarm_info"),
         "agy_subagents": list(payload.get("agy_subagents") or []),
         "local_workers": local_workers,
+        "lane_rollup": payload.get("lane_rollup"),
         "raw_log_tail": str(payload.get("raw_log_tail") or ""),
         "meta": payload.get("meta") or {},
         "child_jobs": child_jobs,
@@ -4355,6 +4356,44 @@ async def local_swarm_thread_detail(
     res = await asyncio.to_thread(_fetch_thread_detail_sync, source, thread_id, int(limit))
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=f"Detail {source}/{thread_id}: {len(res.get('messages') or [])} msgs, {len(res.get('child_jobs') or [])} child jobs")],
+        structured_content=res,
+        is_error=not bool(res.get("ok")),
+    )
+
+
+def _fetch_lanes_rollup_sync(limit: int = 20) -> Dict[str, Any]:
+    lim = max(1, min(int(limit or 20), 40))
+    qs = urllib.parse.urlencode({"limit": lim})
+    code, payload, err = _http_get_json_local(f"{LOCAL_SWARM_UI_BASE}/api/lanes-rollup?{qs}", timeout=18.0)
+    if code != 200 or not isinstance(payload, dict) or not isinstance(payload.get("lanes"), list):
+        mod = _load_local_swarm_ui_mod()
+        if mod is not None and hasattr(mod, "collect_all_lanes_rollup"):
+            payload = mod.collect_all_lanes_rollup(limit=lim)
+        else:
+            return {"ok": False, "lanes": [], "lane_count": 0, "error": err or "lanes rollup unavailable"}
+    return {
+        "ok": True,
+        "lane_count": int(payload.get("lane_count") or len(payload.get("lanes") or [])),
+        "total_agents": int(payload.get("total_agents") or 0),
+        "total_active": int(payload.get("total_active") or 0),
+        "total_local_tok_s": float(payload.get("total_local_tok_s") or 0.0),
+        "lanes": list(payload.get("lanes") or []),
+        "updated_utc": str(payload.get("updated_utc") or _utc_now()),
+    }
+
+
+@mcp.tool(
+    name="local_swarm_lanes_rollup",
+    title="All Lanes Executive Swarm Roll-Up (App)",
+    description="App-only tool returning a unified executive summary across all top-level AGY lanes and their active/recent subagents and local workers.",
+    meta=APP_ONLY_META,
+)
+async def local_swarm_lanes_rollup(
+    limit: int = 20,
+) -> types.CallToolResult:
+    res = await asyncio.to_thread(_fetch_lanes_rollup_sync, int(limit))
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=f"{res.get('lane_count', 0)} lanes, {res.get('total_agents', 0)} agents ({res.get('total_active', 0)} active)")],
         structured_content=res,
         is_error=not bool(res.get("ok")),
     )

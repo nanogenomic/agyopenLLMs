@@ -1804,13 +1804,13 @@ def collect_agents_and_swarms(
                 "kind": "sota_lead",
                 "id": "src:sota_lead",
                 "label": "SOTA Lead / Orca",
-                "sub": "alpha-cp · SOTA",
+                "sub": "host · SOTA",
             }
         elif is_orca:
             upstream = {
                 "kind": "orca",
                 "id": f"src:orca:{program_id}",
-                "label": "Orca alpha-cp",
+                "label": "Orca Remote",
                 "sub": orca_term_handle[:14] if orca_term_handle else "terminal",
             }
         elif tmux_session:
@@ -4482,6 +4482,573 @@ def _resolve_session_file_in_dir(root: Path, thread_id: str) -> Path | None:
 
 _AGY_TRANSCRIPT_CACHE: dict[str, tuple[float, int, list[dict[str, Any]]]] = {}
 _CONSOLIDATED_OUTPUTS_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+_AGY_SUBAGENT_ACTIVITY_CACHE: dict[str, tuple[float, int, dict[str, Any]]] = {}
+_ALL_LANES_ROLLUP_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_ALL_LANES_ROLLUP_LOCK = threading.Lock()
+_ALL_LANES_ROLLUP_REFRESHING: set[int] = set()
+
+
+def _extract_clean_headline(raw_text: str, fallback: str = "", max_chars: int = 180) -> str:
+    """Extract a crisp 1-line human-readable status/result headline from assistant/worker markdown."""
+    txt = redact_secrets(str(raw_text or "")).strip()
+    if not txt:
+        return redact_secrets(str(fallback or "")).strip()[:max_chars]
+    txt = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", txt)
+    txt = re.sub(r"```[\s\S]*?```", " ", txt)
+    best = ""
+    for raw_ln in txt.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        ln = re.sub(r"^[#>*\-•\d.)\s]+", "", ln).strip()
+        ln = ln.replace("**", "").replace("__", "").strip()
+        ln = re.sub(r"^\[(post_message|send_message|notify_user|done|status|update|result)\]\s*", "", ln, flags=re.I).strip()
+        if len(ln) < 8:
+            continue
+        low = ln.lower()
+        if low.startswith(("open the swarm ui", "sidecar://", "---", "===", "|---", "created at:", "completed at:")):
+            continue
+        best = re.sub(r"\s+", " ", ln)
+        break
+    if not best:
+        best = re.sub(r"\s+", " ", txt)
+    if len(best) > max_chars:
+        best = best[: max_chars - 1].rstrip() + "…"
+    return best
+
+
+def _peek_agy_subagent_activity(conv_id: str, max_turns: int = 3, tail_bytes: int = 160 * 1024) -> dict[str, Any]:
+    """Fast mtime-cached extraction of an AGY conversation/subagent's latest headline, output, and recent substantive turns."""
+    empty = {
+        "latest_headline": "",
+        "latest_output": "",
+        "latest_model": "",
+        "active_tool": "",
+        "has_error": False,
+        "has_result": False,
+        "turn_count": 0,
+        "recent_turns": [],
+        "mtime": 0.0,
+    }
+    cid = (conv_id or "").strip()
+    if not cid or not _is_safe_thread_id(cid):
+        return dict(empty)
+    tr_p = _safe_path_under(AGY_BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl", AGY_BRAIN_DIR)
+    if tr_p is None or not tr_p.is_file():
+        return dict(empty)
+    try:
+        st = tr_p.stat()
+        mtime, fsize = float(st.st_mtime), int(st.st_size)
+    except Exception:
+        return dict(empty)
+    cached = _AGY_SUBAGENT_ACTIVITY_CACHE.get(cid)
+    if cached and cached[0] == mtime and cached[1] == fsize:
+        res = dict(cached[2])
+        res["recent_turns"] = [dict(t) for t in cached[2].get("recent_turns", [])[-max_turns:]]
+        return res
+
+    def _ext(obj: Any) -> str:
+        if isinstance(obj, str):
+            return obj
+        if isinstance(obj, list):
+            return "\n".join(x for x in (_ext(i) for i in obj) if x)
+        if isinstance(obj, dict):
+            for k in ("text", "content", "message", "summary", "error"):
+                if obj.get(k):
+                    return _ext(obj[k])
+        return ""
+
+    try:
+        with tr_p.open("rb") as f:
+            if fsize > tail_bytes:
+                f.seek(fsize - tail_bytes)
+                lines = f.read().decode("utf-8", "replace").splitlines()[1:]
+            else:
+                lines = f.read().decode("utf-8", "replace").splitlines()
+    except Exception:
+        return dict(empty)
+
+    turns: list[dict[str, Any]] = []
+    latest_model = ""
+    active_tool = ""
+    has_error = False
+    turn_count = 0
+
+    for raw_ln in lines:
+        raw_ln = raw_ln.strip()
+        if not raw_ln:
+            continue
+        try:
+            rec = json.loads(raw_ln)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rt = str(rec.get("type") or "").strip().lower()
+        ts = str(rec.get("timestamp") or rec.get("created_at") or "")
+        ep = _iso_to_epoch(ts) or mtime
+        if rt in ("planner_response", "assistant_response", "model_response"):
+            turn_count += 1
+            m_str = redact_secrets(str(rec.get("model") or "")).strip()
+            if m_str:
+                latest_model = m_str
+            txt = redact_secrets(_ext(rec.get("content") or rec.get("text") or "")).strip()
+            comm_texts: list[str] = []
+            tool_names: list[str] = []
+            for tc in (rec.get("tool_calls") or []):
+                if isinstance(tc, dict) and tc.get("name"):
+                    nm = str(tc["name"])
+                    tool_names.append(nm)
+                    if nm in ("post_message", "send_message", "notify_user"):
+                        pa = tc.get("args") or tc.get("arguments") or {}
+                        if isinstance(pa, str):
+                            try:
+                                pa = json.loads(pa)
+                            except Exception:
+                                pa = {}
+                        if isinstance(pa, dict):
+                            for k in ("text", "Message", "message", "content", "Content"):
+                                if pa.get(k):
+                                    comm_texts.append(redact_secrets(str(pa[k])).strip())
+                                    break
+            if tool_names:
+                active_tool = ", ".join(tool_names[:3])
+            elif txt:
+                active_tool = ""
+            merged = "\n\n".join(x for x in ([txt] + comm_texts) if x).strip()
+            if merged:
+                low_m = merged.lower()
+                is_res = (
+                    "[done]" in low_m
+                    or "result" in low_m[:120]
+                    or "subagent_receipt" in low_m
+                    or (not tool_names and len(merged) >= 80)
+                )
+                turns.append({
+                    "ts": ts,
+                    "mtime": ep,
+                    "model": m_str or latest_model,
+                    "headline": _extract_clean_headline(merged),
+                    "text": merged[:3200],
+                    "tool_summary": ", ".join(tool_names[:4]),
+                    "is_error": False,
+                    "is_result": bool(is_res),
+                })
+        elif rt == "error_message":
+            err_t = redact_secrets(_ext(rec.get("error") or rec.get("content") or "")).strip()
+            if err_t:
+                has_error = True
+                turns.append({
+                    "ts": ts,
+                    "mtime": ep,
+                    "model": latest_model,
+                    "headline": _extract_clean_headline(err_t, fallback="Error"),
+                    "text": err_t[:1800],
+                    "tool_summary": "",
+                    "is_error": True,
+                    "is_result": False,
+                })
+
+    latest_turn = turns[-1] if turns else None
+    latest_output = latest_turn["text"] if latest_turn else ""
+    latest_headline = (
+        latest_turn["headline"]
+        if latest_turn
+        else (f"Running tool: {active_tool}" if active_tool else "")
+    )
+    has_result = bool(any(t.get("is_result") for t in turns[-3:]))
+    if latest_turn and latest_turn.get("is_error"):
+        has_error = True
+    elif latest_turn and latest_turn.get("is_result"):
+        has_error = False
+
+    res_full = {
+        "latest_headline": latest_headline,
+        "latest_output": latest_output,
+        "latest_model": latest_model,
+        "active_tool": active_tool,
+        "has_error": bool(has_error),
+        "has_result": bool(has_result),
+        "turn_count": turn_count,
+        "recent_turns": turns[-6:],
+        "mtime": mtime,
+    }
+    if len(_AGY_SUBAGENT_ACTIVITY_CACHE) > 256:
+        _AGY_SUBAGENT_ACTIVITY_CACHE.clear()
+    _AGY_SUBAGENT_ACTIVITY_CACHE[cid] = (mtime, fsize, res_full)
+    out = dict(res_full)
+    out["recent_turns"] = [dict(t) for t in res_full["recent_turns"][-max_turns:]]
+    return out
+
+
+def _build_lane_rollup(
+    *,
+    lane_id: str,
+    lane_title: str,
+    coord_model: str,
+    agy_subagents: list[dict[str, Any]],
+    local_workers: list[dict[str, Any]],
+    swarm_board: list[dict[str, Any]],
+    max_sub_turns: int = 3,
+    max_sub_events: int = 120,
+    max_peek_subs: int = 30,
+    tail_bytes: int = 160 * 1024,
+    hard_peek_cap: bool = False,
+) -> dict[str, Any]:
+    """Build a unified executive roll-up + interleaved subagent timeline across ALL AGY subagents & local workers in a lane."""
+    agents: list[dict[str, Any]] = []
+    subagent_events: list[dict[str, Any]] = []
+    model_counts: dict[str, int] = {}
+
+    def _bump_model(m: str) -> None:
+        ms = (m or "").strip()
+        if ms and ms != "agy-app":
+            model_counts[ms] = model_counts.get(ms, 0) + 1
+
+    if coord_model:
+        _bump_model(coord_model)
+
+    peeked_n = 0
+    for s in agy_subagents:
+        sid = str(s.get("id") or "")
+        is_act = bool(s.get("active"))
+        should_peek = (peeked_n < max_peek_subs) if hard_peek_cap else (is_act or peeked_n < max_peek_subs)
+        if should_peek:
+            act = _peek_agy_subagent_activity(sid, max_turns=max_sub_turns, tail_bytes=tail_bytes)
+            peeked_n += 1
+        else:
+            act = {
+                "latest_headline": "",
+                "latest_output": "",
+                "latest_model": str(s.get("model") or ""),
+                "active_tool": "",
+                "has_error": False,
+                "has_result": False,
+                "turn_count": 0,
+                "recent_turns": [],
+                "mtime": float(s.get("mtime") or 0.0),
+            }
+        smodel = str(s.get("model") or act.get("latest_model") or "").strip()
+        if smodel:
+            s["model"] = smodel
+            _bump_model(smodel)
+        has_err = bool(act.get("has_error"))
+        has_res = bool(act.get("has_result"))
+        st_raw = str(s.get("state") or "").upper()
+        if is_act:
+            bucket = "active"
+        elif has_err or "FAIL" in st_raw or "ERROR" in st_raw:
+            bucket = "error"
+        elif has_res or "DONE" in st_raw or "COMPLET" in st_raw or "IDLE" in st_raw or act.get("latest_output"):
+            bucket = "done"
+        else:
+            bucket = "idle"
+        s["latest_headline"] = act["latest_headline"] or f"State: {s.get('state') or 'idle'}"
+        s["latest_output"] = act["latest_output"]
+        s["active_tool"] = act["active_tool"]
+        s["has_error"] = has_err
+        s["has_result"] = has_res
+        s["status_bucket"] = bucket
+        s["turn_count"] = act["turn_count"]
+        s["recent_turns"] = act["recent_turns"]
+
+        is_sw = bool(_SWARM_WORKER_ROLE_RE.match(str(s.get("role") or "")))
+        akind = "swarm_worker" if is_sw else "agy_subagent"
+        agents.append({
+            "id": sid,
+            "source": "agy",
+            "kind": akind,
+            "depth": 1,
+            "role": str(s.get("role") or s.get("title") or sid[:8]),
+            "title": str(s.get("title") or s.get("role") or sid[:8]),
+            "model": smodel,
+            "effort": "",
+            "status": "active" if is_act else bucket,
+            "status_bucket": bucket,
+            "tok_s": None,
+            "elapsed_s": None,
+            "done_check_passed": None,
+            "active_tool": act["active_tool"],
+            "latest_headline": s["latest_headline"],
+            "latest_output": act["latest_output"],
+            "mtime": float(s.get("mtime") or act.get("mtime") or 0.0),
+            "updated_utc": str(s.get("updated_utc") or _epoch_to_iso(act.get("mtime") or 0.0) or ""),
+            "turn_count": act["turn_count"],
+            "parent_job_id": lane_id,
+        })
+        for rt_item in act["recent_turns"]:
+            subagent_events.append({
+                "agent_id": sid,
+                "source": "agy",
+                "agent_title": str(s.get("title") or s.get("role") or sid[:8]),
+                "agent_role": str(s.get("role") or ""),
+                "agent_kind": akind,
+                "depth": 1,
+                "model": str(rt_item.get("model") or smodel),
+                "ts": str(rt_item.get("ts") or ""),
+                "mtime": float(rt_item.get("mtime") or s.get("mtime") or 0.0),
+                "headline": str(rt_item.get("headline") or ""),
+                "text": str(rt_item.get("text") or ""),
+                "tool_summary": str(rt_item.get("tool_summary") or ""),
+                "is_error": bool(rt_item.get("is_error")),
+                "is_result": bool(rt_item.get("is_result")),
+                "active": is_act,
+            })
+
+    lw_ids = {str(w.get("id") or "") for w in local_workers}
+    total_local_tok_s = 0.0
+    for w in local_workers:
+        wid = str(w.get("id") or "")
+        wmod = str(w.get("model") or "").strip()
+        if wmod:
+            _bump_model(wmod)
+        wst = str(w.get("status") or "idle").lower()
+        if wst in ("running", "queued", "active"):
+            bucket = "active"
+        elif wst in ("error", "timeout", "cancelled", "failed"):
+            bucket = "error"
+        elif wst in ("done", "turn_cap", "completed"):
+            bucket = "done"
+        else:
+            bucket = "idle"
+        wls = w.get("live_stream") if isinstance(w.get("live_stream"), dict) else {}
+        tok_s = w.get("tok_s")
+        if bucket == "active" and isinstance(tok_s, (int, float)) and tok_s > 0:
+            total_local_tok_s += float(tok_s)
+        pjid = str(w.get("parent_job_id") or "")
+        depth = 2 if (pjid and pjid in lw_ids) else 1
+        latest_out = str(w.get("latest_output") or "")
+        active_tool = str(wls.get("active_tool") or "")
+        headline = _extract_clean_headline(
+            latest_out,
+            fallback=(f"Running {active_tool}" if active_tool else f"{w.get('role') or 'worker'} ({wst})"),
+        )
+        agents.append({
+            "id": wid,
+            "source": str(w.get("source") or "mcp"),
+            "kind": "local_worker",
+            "depth": depth,
+            "role": str(w.get("role") or w.get("source") or "worker"),
+            "title": str(w.get("title") or wid),
+            "model": wmod,
+            "effort": str(w.get("effort") or ""),
+            "status": wst,
+            "status_bucket": bucket,
+            "tok_s": tok_s,
+            "elapsed_s": w.get("elapsed_s"),
+            "done_check_passed": w.get("done_check_passed"),
+            "active_tool": active_tool,
+            "latest_headline": headline,
+            "latest_output": latest_out,
+            "mtime": float(w.get("mtime") or 0.0),
+            "updated_utc": str(w.get("updated_utc") or ""),
+            "turn_count": 0,
+            "parent_job_id": pjid or lane_id,
+        })
+
+    prio = {"active": 3, "error": 2, "done": 1, "idle": 0}
+    agents.sort(key=lambda a: (prio.get(a["status_bucket"], 0), float(a.get("mtime") or 0.0)), reverse=True)
+    subagent_events.sort(key=lambda e: float(e.get("mtime") or 0.0), reverse=True)
+    subagent_events = list(reversed(subagent_events[:max_sub_events]))
+
+    return {
+        "lane_id": lane_id,
+        "lane_title": lane_title,
+        "coord_model": coord_model,
+        "total_agents": 1 + len(agents),
+        "subagent_count": len(agy_subagents),
+        "local_worker_count": len(local_workers),
+        "active_count": sum(1 for a in agents if a["status_bucket"] == "active"),
+        "done_count": sum(1 for a in agents if a["status_bucket"] == "done"),
+        "error_count": sum(1 for a in agents if a["status_bucket"] == "error"),
+        "idle_count": sum(1 for a in agents if a["status_bucket"] == "idle"),
+        "board_count": len(swarm_board),
+        "total_local_tok_s": round(total_local_tok_s, 1),
+        "model_counts": model_counts,
+        "agents": agents,
+        "subagent_events": subagent_events,
+    }
+
+
+def _compute_all_lanes_rollup(lim: int) -> dict[str, Any]:
+    by_id, _ = _load_agy_summaries()
+    th_doc = collect_threads(source="all", limit=240)
+    all_threads = th_doc.get("threads") or []
+    agy_top = [
+        t for t in all_threads
+        if t.get("source") == "agy" and not t.get("parent_conv_id") and not t.get("is_smoke_test")
+    ]
+    non_agy = [
+        t for t in all_threads
+        if t.get("source") != "agy" and not t.get("is_smoke_test")
+    ]
+
+    local_by_lane: dict[str, list[dict[str, Any]]] = {}
+    for w in non_agy:
+        lid = str(w.get("agy_lane_id") or w.get("agy_conv_id") or w.get("parent_conv_id") or "")
+        if lid:
+            local_by_lane.setdefault(lid, []).append(w)
+
+    jobs_by_id = {str(j.get("job_id") or ""): j for j in _load_mcp_jobs_merged()}
+    lanes_out: list[dict[str, Any]] = []
+    tot_active_all = 0
+    tot_agents_all = 0
+    tot_tok_s_all = 0.0
+
+    for ln_t in agy_top[:lim]:
+        cid = str(ln_t.get("id") or "")
+        title = str(ln_t.get("title") or cid[:8])
+        coord_act = _peek_agy_subagent_activity(cid, max_turns=1, tail_bytes=48 * 1024)
+        raw_t_mod = str(ln_t.get("model") or "").strip()
+        coord_model = (
+            (raw_t_mod if raw_t_mod and raw_t_mod != "agy-app" else "")
+            or str(coord_act.get("latest_model") or "").strip()
+            or _peek_agy_transcript_model(cid)
+            or "agy-app"
+        )
+        coord_headline = coord_act.get("latest_headline") or ""
+        agy_subs = _read_agy_subagents(cid, by_id)
+        lw_raw = local_by_lane.get(cid, [])
+
+        lw_compact: list[dict[str, Any]] = []
+        for w in lw_raw[:25]:
+            wid = str(w.get("id") or "")
+            j = jobs_by_id.get(wid) or {} if w.get("source") == "mcp" else {}
+            latest_out = redact_secrets(str(j.get("answer") or j.get("error") or w.get("prompt_preview") or "")).strip()
+            lw_compact.append({
+                "id": wid,
+                "source": str(w.get("source") or "mcp"),
+                "title": redact_secrets(str(w.get("title") or wid)),
+                "status": str(w.get("status") or "idle"),
+                "role": str(w.get("role") or w.get("source") or "worker"),
+                "backend": str(w.get("backend") or ""),
+                "model": str(w.get("model") or ""),
+                "effort": str(w.get("effort") or ""),
+                "tok_s": w.get("tok_s"),
+                "elapsed_s": j.get("elapsed_s") if j else w.get("elapsed_s"),
+                "done_check_passed": j.get("done_check_passed") if j else None,
+                "parent_job_id": w.get("parent_job_id"),
+                "mtime": float(w.get("mtime") or 0.0),
+                "updated_utc": str(w.get("updated_utc") or ""),
+                "latest_output": latest_out[:1200],
+            })
+
+        rollup = _build_lane_rollup(
+            lane_id=cid,
+            lane_title=title,
+            coord_model=coord_model,
+            agy_subagents=agy_subs,
+            local_workers=lw_compact,
+            swarm_board=[],
+            max_sub_turns=1,
+            max_sub_events=0,
+            max_peek_subs=8,
+            tail_bytes=32 * 1024,
+            hard_peek_cap=True,
+        )
+        board_cnt = int(ln_t.get("swarm_board_count") or 0)
+        is_coord_active = str(ln_t.get("status") or "").lower() in ("active", "running")
+        active_agents = [a for a in rollup["agents"] if a["status_bucket"] == "active"]
+        error_agents = [a for a in rollup["agents"] if a["status_bucket"] == "error"]
+        recent_done = [a for a in rollup["agents"] if a["status_bucket"] not in ("active", "error")][:5]
+
+        tot_active_all += rollup["active_count"] + (1 if is_coord_active else 0)
+        tot_agents_all += rollup["total_agents"]
+        tot_tok_s_all += rollup["total_local_tok_s"]
+
+        lanes_out.append({
+            "lane_id": cid,
+            "source": "agy",
+            "title": title,
+            "status": "active" if (is_coord_active or rollup["active_count"] > 0) else str(ln_t.get("status") or "idle"),
+            "coord_active": is_coord_active,
+            "model": coord_model,
+            "coord_active_tool": str(coord_act.get("active_tool") or ""),
+            "coord_headline": coord_headline,
+            "coord_latest_output": coord_act.get("latest_output", "")[:1600],
+            "mtime": max(
+                float(ln_t.get("mtime") or 0.0),
+                max((float(a.get("mtime") or 0.0) for a in rollup["agents"]), default=0.0),
+            ),
+            "updated_utc": str(ln_t.get("updated_utc") or ""),
+            "counts": {
+                "total_agents": rollup["total_agents"],
+                "active": rollup["active_count"],
+                "done": rollup["done_count"],
+                "error": rollup["error_count"],
+                "agy_subs": rollup["subagent_count"],
+                "local_workers": rollup["local_worker_count"],
+                "board_posts": board_cnt,
+                "tok_s": rollup["total_local_tok_s"],
+            },
+            "model_counts": rollup["model_counts"],
+            "active_agents": active_agents[:12],
+            "error_agents": error_agents[:6],
+            "recent_agents": recent_done,
+        })
+
+    lanes_out.sort(
+        key=lambda l: (
+            1 if l["counts"]["active"] > 0 else 0,
+            1 if l["coord_active"] else 0,
+            float(l.get("mtime") or 0.0),
+        ),
+        reverse=True,
+    )
+    payload = {
+        "ok": True,
+        "lane_count": len(lanes_out),
+        "total_agents": tot_agents_all,
+        "total_active": tot_active_all,
+        "total_local_tok_s": round(tot_tok_s_all, 1),
+        "lanes": lanes_out,
+        "updated_utc": utc_now_iso(),
+    }
+    with _ALL_LANES_ROLLUP_LOCK:
+        _ALL_LANES_ROLLUP_CACHE[lim] = (time.time(), payload)
+    return payload
+
+
+def collect_all_lanes_rollup(limit: int = 20) -> dict[str, Any]:
+    """Executive mission-control roll-up across ALL top-level AGY lanes with stale-while-revalidate caching."""
+    lim = max(1, min(int(limit or 20), 40))
+    cache_lim = 20 if lim <= 20 else lim
+    now = time.time()
+    with _ALL_LANES_ROLLUP_LOCK:
+        cached = _ALL_LANES_ROLLUP_CACHE.get(cache_lim)
+        already_refreshing = cache_lim in _ALL_LANES_ROLLUP_REFRESHING
+    if cached:
+        age = now - cached[0]
+        if age >= 8.0 and not already_refreshing:
+            def _bg_refresh(target_lim: int) -> None:
+                try:
+                    _compute_all_lanes_rollup(target_lim)
+                finally:
+                    with _ALL_LANES_ROLLUP_LOCK:
+                        _ALL_LANES_ROLLUP_REFRESHING.discard(target_lim)
+
+            with _ALL_LANES_ROLLUP_LOCK:
+                if cache_lim not in _ALL_LANES_ROLLUP_REFRESHING:
+                    _ALL_LANES_ROLLUP_REFRESHING.add(cache_lim)
+                    threading.Thread(
+                        target=_bg_refresh, args=(cache_lim,), name="lanes-rollup-swr", daemon=True
+                    ).start()
+        if age < 120.0:
+            doc = cached[1]
+            if lim < cache_lim and len(doc.get("lanes") or []) > lim:
+                out = dict(doc)
+                out["lanes"] = list(doc["lanes"][:lim])
+                out["lane_count"] = len(out["lanes"])
+                return out
+            return doc
+
+    doc = _compute_all_lanes_rollup(cache_lim)
+    if lim < cache_lim and len(doc.get("lanes") or []) > lim:
+        out = dict(doc)
+        out["lanes"] = list(doc["lanes"][:lim])
+        out["lane_count"] = len(out["lanes"])
+        return out
+    return doc
 
 
 _SYS_PEER_SENDER_RE = re.compile(
@@ -5041,6 +5608,16 @@ def collect_thread_detail(source: str, thread_id: str, max_messages: int = 200) 
                     m["model"] = latest_model
         board_doc = _read_agy_swarm_board(cid, max_posts=150, agy_subagents=agy_subagents, coord_model=latest_model)
         local_workers = _collect_linked_local_workers(cid)
+        lane_rollup = _build_lane_rollup(
+            lane_id=cid,
+            lane_title=lane_title,
+            coord_model=latest_model or "agy-app",
+            agy_subagents=agy_subagents,
+            local_workers=local_workers,
+            swarm_board=board_doc.get("posts") or [],
+            max_sub_turns=3,
+            max_sub_events=120,
+        )
         is_running = bool(rec and "RUNNING" in rec.get("status_raw", "").upper()) or any(s.get("active") for s in agy_subagents) or any(str(w.get("status") or "").lower() in ("running", "queued", "active") for w in local_workers)
         status = "active" if is_running else (str(ho.get("status")) if ho and ho.get("status") else "idle")
         agy_live_stream = _parse_agy_live_stream(tr_p, is_running=bool(rec and "RUNNING" in rec.get("status_raw", "").upper()), model=latest_model, agent_label=agent_label)
@@ -5101,6 +5678,7 @@ def collect_thread_detail(source: str, thread_id: str, max_messages: int = 200) 
             "swarm_info": board_doc.get("swarm"),
             "agy_subagents": agy_subagents,
             "local_workers": local_workers,
+            "lane_rollup": lane_rollup,
             "raw_log_tail": "",
             "meta": {
                 "exit_code": None,
@@ -6165,8 +6743,10 @@ class CockpitEngine:
             pass
         t_cluster = threading.Thread(target=self._cluster_loop, name="cluster-poller", daemon=True)
         t_fast = threading.Thread(target=self._fast_loop, name="fast-poller", daemon=True)
+        t_warm = threading.Thread(target=lambda: collect_all_lanes_rollup(20), name="lanes-rollup-prewarm", daemon=True)
         t_cluster.start()
         t_fast.start()
+        t_warm.start()
         self._threads = [t_cluster, t_fast]
 
     def stop(self) -> None:
@@ -8459,6 +9039,9 @@ def make_handler(engine: CockpitEngine):
             elif path == "/api/outputs":
                 payload = collect_consolidated_outputs(lane_id="all", limit=50)
                 self._send_bytes(200, "application/json; charset=utf-8", json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+            elif path == "/api/lanes-rollup":
+                payload = collect_all_lanes_rollup(limit=20)
+                self._send_bytes(200, "application/json; charset=utf-8", json.dumps(payload, separators=(",", ":")).encode("utf-8"))
             elif path.startswith("/api/threads/"):
                 self._handle_thread_detail(path, qs)
             elif path == "/healthz":
@@ -8496,6 +9079,15 @@ def make_handler(engine: CockpitEngine):
                 except ValueError:
                     lim_p = 100
                 payload = collect_consolidated_outputs(lane_id=lane_p, limit=lim_p)
+                self._send_bytes(200, "application/json; charset=utf-8", json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+                return
+            if path == "/api/lanes-rollup":
+                params = urllib.parse.parse_qs(qs)
+                try:
+                    lim_p = int((params.get("limit") or ["20"])[0])
+                except ValueError:
+                    lim_p = 20
+                payload = collect_all_lanes_rollup(limit=lim_p)
                 self._send_bytes(200, "application/json; charset=utf-8", json.dumps(payload, separators=(",", ":")).encode("utf-8"))
                 return
             if path.startswith("/api/threads/"):

@@ -247,6 +247,103 @@ interface ChildJobSummary {
   summary?: string;
 }
 
+interface LaneRollupAgent {
+  id: string;
+  source: string;
+  kind: string;
+  depth: number;
+  role: string;
+  title: string;
+  model: string;
+  effort?: string;
+  status: string;
+  status_bucket: "active" | "done" | "error" | "idle" | string;
+  tok_s?: number | null;
+  elapsed_s?: number | null;
+  done_check_passed?: boolean | null;
+  active_tool?: string;
+  latest_headline?: string;
+  latest_output?: string;
+  mtime?: number;
+  updated_utc?: string;
+  turn_count?: number;
+  parent_job_id?: string;
+}
+
+interface LaneSubagentEvent {
+  agent_id: string;
+  source: string;
+  agent_title: string;
+  agent_role?: string;
+  agent_kind: string;
+  depth?: number;
+  model?: string;
+  ts?: string;
+  mtime?: number;
+  headline?: string;
+  text: string;
+  tool_summary?: string;
+  is_error?: boolean;
+  is_result?: boolean;
+  active?: boolean;
+}
+
+interface LaneRollup {
+  lane_id: string;
+  lane_title: string;
+  coord_model?: string;
+  total_agents: number;
+  subagent_count: number;
+  local_worker_count: number;
+  active_count: number;
+  done_count: number;
+  error_count: number;
+  idle_count: number;
+  board_count: number;
+  total_local_tok_s?: number;
+  model_counts?: Record<string, number>;
+  agents: LaneRollupAgent[];
+  subagent_events: LaneSubagentEvent[];
+}
+
+interface AllLaneRollupEntry {
+  lane_id: string;
+  source: string;
+  title: string;
+  status: string;
+  coord_active?: boolean;
+  model?: string;
+  coord_active_tool?: string;
+  coord_headline?: string;
+  coord_latest_output?: string;
+  mtime?: number;
+  updated_utc?: string;
+  counts: {
+    total_agents: number;
+    active: number;
+    done: number;
+    error: number;
+    agy_subs: number;
+    local_workers: number;
+    board_posts: number;
+    tok_s: number;
+  };
+  model_counts?: Record<string, number>;
+  active_agents: LaneRollupAgent[];
+  error_agents: LaneRollupAgent[];
+  recent_agents: LaneRollupAgent[];
+}
+
+interface AllLanesRollupResponse {
+  ok: boolean;
+  lane_count: number;
+  total_agents: number;
+  total_active: number;
+  total_local_tok_s: number;
+  lanes: AllLaneRollupEntry[];
+  updated_utc?: string;
+}
+
 interface ThreadDetail {
   ok: boolean;
   source: string;
@@ -261,6 +358,7 @@ interface ThreadDetail {
   swarm_info?: Record<string, unknown> | null;
   agy_subagents?: AgySubagentSummary[];
   local_workers?: LocalWorkerSummary[];
+  lane_rollup?: LaneRollup;
   raw_log_tail?: string;
   child_jobs?: ChildJobSummary[];
   updated_utc?: string;
@@ -354,8 +452,10 @@ interface GestaltSnapshot {
 }
 
 type AppView = "workspace" | "fleet" | "gestalt";
-type RightSelection = "consolidated" | "new_chat" | "thread";
-type DetailViewMode = "unified" | "consolidated" | "swarm_board" | "trace";
+type RightSelection = "lanes_rollup" | "consolidated" | "new_chat" | "thread";
+type DetailViewMode = "lane_stream" | "unified" | "consolidated" | "swarm_board" | "trace";
+type LaneStreamFilter = "all" | "active" | "results" | "errors" | "local" | "board";
+type AllLanesFilter = "all" | "active" | "errors";
 type SidebarFilter = "all" | "active" | "swarms" | "local";
 type AutoStreamMode = "off" | "attach" | "send";
 
@@ -464,6 +564,10 @@ function shortModelName(m?: string): string {
   if (low.includes("gpt-6.2-astra") || low.includes("gpt-6-2-astra")) return "GPT-6.2 Astra";
   if (low.includes("gpt-6.2-sol")) return "GPT-6.2 Sol";
   if (low === "agy-app") return "AGY App";
+  if (low.startsWith("model_placeholder_")) {
+    const tag = m.slice("MODEL_PLACEHOLDER_".length).trim();
+    return tag ? `AGY Cloud (${tag})` : "AGY Cloud";
+  }
   return m.length > 28 ? m.slice(0, 27) + "…" : m;
 }
 
@@ -636,8 +740,15 @@ function renderMarkdownSafe(rawText: string): string {
 // Application State
 // ---------------------------------------------------------------------------
 let activeView: AppView = "workspace";
-let rightSelection: RightSelection = "consolidated";
-let detailViewMode: DetailViewMode = "unified";
+let rightSelection: RightSelection = "lanes_rollup";
+let detailViewMode: DetailViewMode = "lane_stream";
+let laneStreamFilter: LaneStreamFilter = "all";
+let laneStreamAgentFilter = "all";
+let laneStreamNewestFirst = true;
+let laneRosterShowAll = false;
+let allLanesFilter: AllLanesFilter = "all";
+let allLanesRollup: AllLanesRollupResponse | null = null;
+let allLanesLoading = false;
 let sidebarFilter: SidebarFilter = "all";
 let searchQuery = "";
 let showSmokeTests = false;
@@ -918,6 +1029,92 @@ async function loadThreads(silent = true): Promise<void> {
   }
 }
 
+async function loadAllLanesRollup(silent = true): Promise<void> {
+  if (legacyMode) return;
+  if (!silent) allLanesLoading = true;
+  try {
+    const res = await callToolBounded("local_swarm_lanes_rollup", { limit: 20 });
+    const sc = res?.structuredContent as AllLanesRollupResponse | undefined;
+    if (sc && Array.isArray(sc.lanes)) {
+      allLanesRollup = sc;
+      return;
+    }
+  } catch (err) {
+    // Graceful fallback if connected to an older MCP server without local_swarm_lanes_rollup
+    if (!isMethodNotFoundErr(err) && !silent) {
+      lastError = `Failed to load lanes roll-up: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  } finally {
+    allLanesLoading = false;
+  }
+  // Synthesize lightweight fallback roll-up from already-loaded agyLanes + threadsList
+  if (!allLanesRollup && agyLanes.length > 0) {
+    const lanes: AllLaneRollupEntry[] = agyLanes.map((al) => {
+      const subs: LaneRollupAgent[] = (al.agy_subagents || []).map((s) => ({
+        id: s.id,
+        source: "agy",
+        kind: "agy_subagent",
+        depth: 1,
+        role: s.role || s.title || s.id.slice(0, 8),
+        title: s.title || s.role || s.id.slice(0, 8),
+        model: s.model || "",
+        status: s.active ? "active" : "idle",
+        status_bucket: s.active ? "active" : "done",
+        latest_headline: s.state || "",
+        mtime: s.mtime || 0,
+      }));
+      const lws: LaneRollupAgent[] = threadsList
+        .filter((t) => t.source !== "agy" && t.agy_lane_id === al.id)
+        .map((t) => ({
+          id: t.id,
+          source: t.source,
+          kind: "local_worker",
+          depth: 1,
+          role: t.role || t.source,
+          title: t.title || t.id,
+          model: t.model_alias || t.model || "",
+          status: t.status,
+          status_bucket: isRunningStatus(t.status) ? "active" : t.status === "error" || t.status === "timeout" ? "error" : "done",
+          tok_s: t.tok_s ?? null,
+          latest_headline: t.prompt_preview || "",
+          mtime: t.mtime || 0,
+        }));
+      const allA = [...subs, ...lws];
+      return {
+        lane_id: al.id,
+        source: "agy",
+        title: al.title || al.id.slice(0, 8),
+        status: al.status || "idle",
+        coord_active: isRunningStatus(al.status),
+        model: al.model || "agy-app",
+        coord_headline: "",
+        mtime: al.mtime || 0,
+        counts: {
+          total_agents: 1 + allA.length,
+          active: allA.filter((a) => a.status_bucket === "active").length,
+          done: allA.filter((a) => a.status_bucket === "done").length,
+          error: allA.filter((a) => a.status_bucket === "error").length,
+          agy_subs: subs.length,
+          local_workers: lws.length,
+          board_posts: al.swarm_board_count || 0,
+          tok_s: 0,
+        },
+        active_agents: allA.filter((a) => a.status_bucket === "active"),
+        error_agents: allA.filter((a) => a.status_bucket === "error"),
+        recent_agents: allA.filter((a) => a.status_bucket !== "active").slice(0, 5),
+      };
+    });
+    allLanesRollup = {
+      ok: true,
+      lane_count: lanes.length,
+      total_agents: lanes.reduce((acc, l) => acc + l.counts.total_agents, 0),
+      total_active: lanes.reduce((acc, l) => acc + l.counts.active + (l.coord_active ? 1 : 0), 0),
+      total_local_tok_s: 0,
+      lanes,
+    };
+  }
+}
+
 async function loadConsolidatedOutputs(silent = true): Promise<void> {
   if (legacyMode) return;
   try {
@@ -1188,6 +1385,20 @@ async function handleSaveGestalt(scope: "cluster" | "lane"): Promise<void> {
 // ---------------------------------------------------------------------------
 // Actions: Select, Send, Spawn Child, Spawn Swarm, Stop
 // ---------------------------------------------------------------------------
+function selectLanesRollup(): void {
+  rightSelection = "lanes_rollup";
+  activeView = "workspace";
+  composerMode = "new_chat";
+  stickToBottom = false;
+  showNewOutputPill = false;
+  lastRenderedStreamKey = "";
+  renderWorkspaceParts();
+  void loadAllLanesRollup(false).then(() => {
+    renderRightHeader();
+    renderRightStream(false);
+  });
+}
+
 function selectConsolidated(): void {
   rightSelection = "consolidated";
   activeView = "workspace";
@@ -1218,14 +1429,21 @@ function selectThread(source: string, threadId: string, initialMode?: DetailView
   selectedSource = source;
   selectedThreadId = threadId;
   swarmRosterFilter = "all";
+  laneStreamFilter = "all";
+  laneStreamAgentFilter = "all";
+  laneRosterShowAll = false;
   if (initialMode) {
     detailViewMode = initialMode;
-  } else if (detailViewMode === "swarm_board" && source !== "agy") {
-    detailViewMode = "unified";
-  } else if (!initialMode && source === "agy" && detailViewMode === "swarm_board") {
+  } else if (source === "agy") {
+    const agyRow = agyLanes.find((a) => a.id === threadId);
+    const hasSwarmKids =
+      agyRow &&
+      ((agyRow.agy_subagents_total || 0) > 0 || (agyRow.child_count || 0) > 0 || (agyRow.swarm_board_count || 0) > 0);
+    detailViewMode = hasSwarmKids ? "lane_stream" : "unified";
+  } else {
     detailViewMode = "unified";
   }
-  stickToBottom = true;
+  stickToBottom = detailViewMode !== "lane_stream";
   showNewOutputPill = false;
   lastRenderedStreamKey = "";
 
@@ -1241,7 +1459,12 @@ function selectThread(source: string, threadId: string, initialMode?: DetailView
     const th = selectedDetail?.thread;
     if (th?.cwd) compCwd = th.cwd;
     renderWorkspaceParts();
-    scrollStreamToBottom(false);
+    if (detailViewMode === "lane_stream" && laneStreamNewestFirst) {
+      const stream = document.getElementById("chat-stream");
+      if (stream) stream.scrollTop = 0;
+    } else {
+      scrollStreamToBottom(false);
+    }
   });
 }
 
@@ -1553,7 +1776,11 @@ async function runPollTick(): Promise<void> {
       if (isLinkedToChat() && autoStreamMode !== "off") {
         await refreshSubagentJobs(true);
       }
-      if (rightSelection === "consolidated") {
+      if (rightSelection === "lanes_rollup") {
+        await loadAllLanesRollup(true);
+        renderRightHeader();
+        renderRightStream(false);
+      } else if (rightSelection === "consolidated") {
         await loadConsolidatedOutputs(true);
         renderRightStream(false);
       } else if (rightSelection === "thread" && selectedSource && selectedThreadId && !legacyMode) {
@@ -1925,6 +2152,14 @@ function renderSidebarList(): void {
       ? `<div class="empty-state" style="padding:14px 6px">No matching threads. Click <strong>+ New Local Chat</strong> or adjust filter!</div>`
       : `${agyTreeHtml}${standaloneHtml}`;
 
+  const pinnedLanes = document.getElementById("btn-lanes-rollup-pinned");
+  if (pinnedLanes) {
+    pinnedLanes.classList.toggle("is-active", activeView === "workspace" && rightSelection === "lanes_rollup");
+    const cntEl = pinnedLanes.querySelector(".lanes-rollup-cnt");
+    if (cntEl && allLanesRollup) {
+      cntEl.textContent = `${allLanesRollup.total_active} active`;
+    }
+  }
   const pinned = document.getElementById("btn-consolidated-pinned");
   if (pinned) {
     pinned.classList.toggle("is-active", activeView === "workspace" && rightSelection === "consolidated");
@@ -1977,7 +2212,7 @@ function renderRightHeader(): void {
               <span class="dot"></span>${esc(sum?.up_required ?? "-")}/${esc(sum?.total_required ?? "-")} Core UP
             </span>
           </div>
-          <div class="ws-subrow">local GPU1/GPU2 + Delta LFM3/VL · $0 Cloud Quota</div>
+          <div class="ws-subrow">Local GPU1/GPU2 + Auxiliary Serving · $0 Cloud Quota</div>
         </div>
       </div>
       <div class="ws-head-right">
@@ -1989,12 +2224,17 @@ function renderRightHeader(): void {
     return;
   }
 
-  let title = "★ Consolidated Local Outputs";
-  let subHtml = `Chronological summary across active AGY, Swarm, MCP, omp &amp; Pi lanes`;
+  let title = "🌐 All Lanes Swarm Roll-Up";
+  let subHtml = allLanesRollup
+    ? `<span class="chip">${allLanesRollup.lane_count} lanes</span><span class="chip">${allLanesRollup.total_agents} total agents</span><span class="pill pill-up"><span class="dot"></span>${allLanesRollup.total_active} active</span>${allLanesRollup.total_local_tok_s > 0 ? `<span class="toks-badge">⚡ ${allLanesRollup.total_local_tok_s.toFixed(0)} t/s</span>` : ""}`
+    : `Executive live summary across every coordinator, subagent, swarm worker, and local GPU lane`;
   let parentBreadcrumb = "";
   let runningStopId = "";
 
-  if (rightSelection === "new_chat") {
+  if (rightSelection === "consolidated") {
+    title = "★ Consolidated Local Outputs";
+    subHtml = `Chronological summary across active AGY, Swarm, MCP, omp &amp; Pi lanes`;
+  } else if (rightSelection === "new_chat") {
     title = "New Local Conversation";
     subHtml = `Type below to launch on Qwen4 (:8014 DFlash2 high) or Flash-Next (:8012 medium) at $0 cloud quota`;
   } else if (rightSelection === "thread") {
@@ -2039,10 +2279,18 @@ function renderRightHeader(): void {
   }
 
   const isAgy = selectedSource === "agy";
+  const lrCount =
+    selectedDetail?.lane_rollup?.total_agents ??
+    (1 + (selectedDetail?.agy_subagents?.length || 0) + (selectedDetail?.local_workers?.length || 0));
   const viewPills =
     rightSelection === "thread"
       ? `
       <div class="view-pills">
+        ${
+          isAgy
+            ? `<button type="button" class="view-pill ${detailViewMode === "lane_stream" ? "is-active" : ""}" data-view-mode="lane_stream">⚡ Lane Stream${lrCount > 1 ? ` (${lrCount})` : ""}</button>`
+            : ""
+        }
         <button type="button" class="view-pill ${detailViewMode === "unified" ? "is-active" : ""}" data-view-mode="unified">Unified Chat</button>
         <button type="button" class="view-pill ${detailViewMode === "consolidated" ? "is-active" : ""}" data-view-mode="consolidated">Consolidated</button>
         ${
@@ -2518,7 +2766,7 @@ function renderLiveStreamCard(ls?: LiveStreamState, th?: ThreadSummary | null): 
 
   const textBox = ls.text
     ? `<div>${renderMarkdownSafe(ls.text)}<span class="stream-cursor"></span></div>`
-    : `<div style="color:var(--fg-secondary);font-size:12px"><span class="pulse-dot"></span> ${ls.thinking ? "Reasoning before output…" : "Streaming from local GPU…"}<span class="stream-cursor"></span></div>`;
+    : `<div style="color:var(--fg-secondary);font-size:12px"><span class="pulse-dot"></span> ${ls.thinking ? "Reasoning before output…" : th?.source === "agy" ? "Active turn in progress…" : "Streaming from local GPU…"}<span class="stream-cursor"></span></div>`;
 
   const cardModel = ls.model || th?.model || "";
   const cardLabel = ls.agent_label || th?.agent_label || th?.title || "";
@@ -2599,6 +2847,476 @@ function scrollStreamToBottom(smooth = false): void {
   if (pill) pill.style.display = "none";
 }
 
+function renderRollupAgentRow(a: LaneRollupAgent, keyPrefix: string, allowFilter: boolean): string {
+  const dotCls =
+    a.status_bucket === "active"
+      ? "is-active"
+      : a.status_bucket === "error"
+      ? "is-err"
+      : a.status_bucket === "done"
+      ? "is-done"
+      : "is-idle";
+  const kindLabel =
+    a.kind === "local_worker"
+      ? `d${a.depth || 1}·${a.source}`
+      : a.kind === "swarm_worker"
+      ? "swarm"
+      : "sub";
+  const expKey = `${keyPrefix}:ag:${a.id}`;
+  const isExp = expandedCollapseIds.has(expKey);
+  const isFiltered = allowFilter && laneStreamAgentFilter === a.id;
+  const tokBadge =
+    typeof a.tok_s === "number" && a.tok_s > 0
+      ? `<span class="toks-badge" style="font-size:10px;padding:0 5px">⚡ ${a.tok_s.toFixed(0)} t/s</span>`
+      : "";
+  const toolChip = a.active_tool ? `<span class="chip mono" style="color:#fcd34d">⚙ ${esc(a.active_tool)}</span>` : "";
+  const hasOut = Boolean((a.latest_output || "").trim());
+  const age = fmtAge(a.mtime);
+  return `
+    <div class="lr-agent-row ${isFiltered ? "is-selected" : ""}">
+      <div class="lr-agent-main">
+        <span class="lr-dot ${dotCls}" title="${esc(a.status)}"></span>
+        <span class="chip mono" style="font-size:10px;padding:0 5px">${esc(kindLabel)}</span>
+        <strong class="lr-agent-title" title="${esc(a.title)}">${esc(a.title)}</strong>
+        ${a.model ? `<span class="chip chip-model" title="${esc(a.model)}">${esc(shortModelName(a.model))}</span>` : ""}
+        ${tokBadge}
+        ${toolChip}
+        <span class="lr-agent-hl" title="${esc(a.latest_headline || "")}">${esc(a.latest_headline || a.status)}</span>
+      </div>
+      <div class="lr-agent-actions">
+        ${age ? `<span class="mono" style="font-size:10px;color:var(--fg-muted)">${esc(age)}</span>` : ""}
+        ${
+          allowFilter
+            ? `<button type="button" class="btn-mini ${isFiltered ? "is-on" : ""}" data-lane-agent="${esc(isFiltered ? "all" : a.id)}" title="Filter stream to this agent">${isFiltered ? "Filtered" : "Filter"}</button>`
+            : ""
+        }
+        ${
+          hasOut
+            ? `<button type="button" class="btn-mini" data-collapse-key="${esc(expKey)}" title="Expand latest output inline">${isExp ? "Hide ▾" : "Read ▸"}</button>`
+            : ""
+        }
+        <button type="button" class="btn-mini" data-jump-src="${esc(a.source)}" data-jump-id="${esc(a.id)}" title="Open full dedicated conversation">↗</button>
+      </div>
+    </div>
+    ${
+      isExp && hasOut
+        ? `<div class="lr-agent-expanded">${renderMarkdownSafe(a.latest_output || "")}</div>`
+        : ""
+    }`;
+}
+
+function renderAllLanesRollupHtml(): string {
+  if (allLanesLoading && !allLanesRollup) {
+    return `<div class="empty-state">Gathering live roll-up across all lanes and subagents…</div>`;
+  }
+  const data = allLanesRollup;
+  if (!data || !Array.isArray(data.lanes) || data.lanes.length === 0) {
+    return `<div class="empty-state">No active lanes found yet. Click <strong>↻</strong> to refresh or start a local chat below.</div>`;
+  }
+  const lanes = data.lanes.filter((ln) => {
+    if (allLanesFilter === "active") return ln.coord_active || ln.counts.active > 0;
+    if (allLanesFilter === "errors") return ln.counts.error > 0;
+    return true;
+  });
+
+  const filterBar = `
+    <div class="lr-topbar">
+      <div class="lr-kpi-row">
+        <span class="lr-kpi"><strong>${data.lane_count}</strong> Lanes</span>
+        <span class="lr-kpi"><strong>${data.total_agents}</strong> Total Agents</span>
+        <span class="lr-kpi is-green"><strong>${data.total_active}</strong> Active</span>
+        ${data.total_local_tok_s > 0 ? `<span class="lr-kpi is-cyan"><strong>⚡ ${data.total_local_tok_s.toFixed(0)}</strong> Local t/s</span>` : ""}
+      </div>
+      <div class="view-pills">
+        <button type="button" class="view-pill ${allLanesFilter === "all" ? "is-active" : ""}" data-all-lanes-filter="all">All Lanes (${data.lanes.length})</button>
+        <button type="button" class="view-pill ${allLanesFilter === "active" ? "is-active" : ""}" data-all-lanes-filter="active">⚡ Active (${data.lanes.filter((l) => l.coord_active || l.counts.active > 0).length})</button>
+        <button type="button" class="view-pill ${allLanesFilter === "errors" ? "is-active" : ""}" data-all-lanes-filter="errors">✖ Errors (${data.lanes.filter((l) => l.counts.error > 0).length})</button>
+        <button type="button" class="btn btn-sm" id="btn-refresh-lanes-rollup" title="Refresh all lanes">↻</button>
+      </div>
+    </div>`;
+
+  if (lanes.length === 0) {
+    return `${filterBar}<div class="empty-state">No lanes match the selected filter.</div>`;
+  }
+
+  const cards = lanes
+    .map((ln) => {
+      const c = ln.counts;
+      const age = fmtAge(ln.mtime);
+      const coordExpKey = `alllanes:coord:${ln.lane_id}`;
+      const coordExp = expandedCollapseIds.has(coordExpKey);
+      const shownAgents: LaneRollupAgent[] = [
+        ...(ln.active_agents || []).slice(0, 6),
+        ...(ln.error_agents || []).slice(0, 3),
+        ...(ln.recent_agents || []).slice(0, (ln.active_agents || []).length > 0 ? 3 : 5),
+      ];
+      const hiddenCount = Math.max(0, (c.total_agents - 1) - shownAgents.length);
+      const groupedModels = new Map<string, number>();
+      for (const [m, cnt] of Object.entries(ln.model_counts || {})) {
+        const lbl = shortModelName(m);
+        groupedModels.set(lbl, (groupedModels.get(lbl) || 0) + cnt);
+      }
+      const modelPills = Array.from(groupedModels.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4)
+        .map(([lbl, cnt]) => `<span class="chip chip-model">${cnt}× ${esc(lbl)}</span>`)
+        .join("");
+      return `
+        <div class="lr-lane-card ${c.active > 0 || ln.coord_active ? "is-live" : ""}">
+          <div class="lr-lane-head">
+            <div class="lr-lane-title-wrap">
+              ${threadStatusPill(ln.status)}
+              <button type="button" class="lr-lane-title-btn" data-open-lane-stream="${esc(ln.lane_id)}" title="Open Unified Lane Stream for all conversations in this lane">
+                ${esc(ln.title)}
+              </button>
+              ${ln.model && ln.model !== "agy-app" ? `<span class="chip chip-model" title="${esc(ln.model)}">${esc(shortModelName(ln.model))}</span>` : ""}
+              ${ln.coord_active_tool ? `<span class="chip mono" style="color:#fcd34d">⚙ ${esc(ln.coord_active_tool)}</span>` : ""}
+              ${age ? `<span class="mono" style="font-size:11px;color:var(--fg-muted)">${esc(age)}</span>` : ""}
+            </div>
+            <div class="lr-lane-head-actions">
+              <button type="button" class="btn btn-sm btn-primary" data-open-lane-stream="${esc(ln.lane_id)}">⚡ Lane Stream (${c.total_agents})</button>
+              <button type="button" class="btn btn-sm" data-jump-src="agy" data-jump-id="${esc(ln.lane_id)}">Chat</button>
+            </div>
+          </div>
+          ${
+            ln.coord_headline
+              ? `<div class="lr-coord-line">
+                   <span class="chip" style="font-size:10px">Coordinator</span>
+                   <span class="lr-coord-hl">${esc(ln.coord_headline)}</span>
+                   ${ln.coord_latest_output ? `<button type="button" class="btn-mini" data-collapse-key="${esc(coordExpKey)}">${coordExp ? "Hide ▾" : "Read ▸"}</button>` : ""}
+                 </div>
+                 ${coordExp && ln.coord_latest_output ? `<div class="lr-agent-expanded">${renderMarkdownSafe(ln.coord_latest_output)}</div>` : ""}`
+              : ""
+          }
+          <div class="lr-lane-meta-row">
+            <span class="chip">${c.agy_subs} agy-subs</span>
+            <span class="chip">${c.local_workers} local</span>
+            ${c.active > 0 ? `<span class="pill pill-up" style="font-size:10px;padding:0 6px">${c.active} active</span>` : ""}
+            ${c.done > 0 ? `<span class="chip" style="color:#34d399">✓ ${c.done} done</span>` : ""}
+            ${c.error > 0 ? `<span class="pill pill-down" style="font-size:10px;padding:0 6px">✖ ${c.error} err</span>` : ""}
+            ${c.board_posts > 0 ? `<span class="chip">📋 ${c.board_posts} board</span>` : ""}
+            ${c.tok_s > 0 ? `<span class="toks-badge">⚡ ${c.tok_s.toFixed(0)} t/s</span>` : ""}
+            ${modelPills}
+          </div>
+          ${
+            shownAgents.length > 0
+              ? `<div class="lr-agent-list">
+                   ${shownAgents.map((a) => renderRollupAgentRow(a, `all:${ln.lane_id}`, false)).join("")}
+                   ${
+                     hiddenCount > 0
+                       ? `<button type="button" class="lr-more-btn" data-open-lane-stream="${esc(ln.lane_id)}">+ ${hiddenCount} more agents in this lane — open ⚡ Lane Stream →</button>`
+                       : ""
+                   }
+                 </div>`
+              : ""
+          }
+        </div>`;
+    })
+    .join("");
+
+  return `${filterBar}<div class="lr-lanes-grid">${cards}</div>`;
+}
+
+function renderLaneStreamHtml(
+  th: ThreadSummary | undefined,
+  lr: LaneRollup | undefined,
+  msgs: ThreadMessage[],
+  swarmPosts: SwarmBoardPost[],
+  localWorkers: LocalWorkerSummary[],
+  ls: LiveStreamState | undefined,
+  aws: ActiveWorkerStream[],
+  laneId: string
+): string {
+  const agents = lr?.agents || [];
+  const subEvents = lr?.subagent_events || [];
+  const groupedModels = new Map<string, number>();
+  for (const [m, cnt] of Object.entries(lr?.model_counts || {})) {
+    const lbl = shortModelName(m);
+    groupedModels.set(lbl, (groupedModels.get(lbl) || 0) + cnt);
+  }
+  const modelPills = Array.from(groupedModels.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([lbl, cnt]) => `<span class="chip chip-model">${cnt}× ${esc(lbl)}</span>`)
+    .join("");
+
+  const visibleAgents = laneRosterShowAll ? agents : agents.slice(0, 10);
+  const hiddenAgents = Math.max(0, agents.length - visibleAgents.length);
+
+  const summaryHeader = `
+    <div class="lr-summary-box">
+      <div class="lr-kpi-row">
+        <span class="lr-kpi"><strong>${lr?.total_agents ?? 1}</strong> Agents in Lane</span>
+        <span class="lr-kpi is-green"><strong>${lr?.active_count ?? 0}</strong> Active</span>
+        <span class="lr-kpi"><strong>${lr?.done_count ?? 0}</strong> Done</span>
+        ${(lr?.error_count ?? 0) > 0 ? `<span class="lr-kpi is-red"><strong>${lr?.error_count}</strong> Errors</span>` : ""}
+        <span class="lr-kpi"><strong>${lr?.board_count ?? swarmPosts.length}</strong> Board</span>
+        ${(lr?.total_local_tok_s ?? 0) > 0 ? `<span class="lr-kpi is-cyan"><strong>⚡ ${(lr?.total_local_tok_s || 0).toFixed(0)}</strong> t/s</span>` : ""}
+        ${modelPills}
+      </div>
+      ${
+        agents.length > 0
+          ? `<div class="lr-agent-list" style="margin-top:8px">
+               ${visibleAgents.map((a) => renderRollupAgentRow(a, `lane:${laneId}`, true)).join("")}
+               ${
+                 hiddenAgents > 0
+                   ? `<button type="button" class="lr-more-btn" data-lane-roster-more="1">Show all ${agents.length} agents (+${hiddenAgents} more)</button>`
+                   : agents.length > 10
+                   ? `<button type="button" class="lr-more-btn" data-lane-roster-more="0">Collapse roster to top 10</button>`
+                   : ""
+               }
+             </div>`
+          : `<div style="font-size:12px;color:var(--fg-muted);margin-top:6px">No child subagents or local workers linked to this lane yet.</div>`
+      }
+    </div>`;
+
+  // Build unified interleaved stream across Coordinator + ALL AGY Subagents + ALL Local Workers + Swarm Board
+  interface UnifiedEvent {
+    key: string;
+    mtime: number;
+    ts: string;
+    agentId: string;
+    agentLabel: string;
+    source: string;
+    kind: "coord" | "subagent" | "local" | "board" | "peer";
+    depthTag: string;
+    model: string;
+    tokS?: number | null;
+    isActive: boolean;
+    isResult: boolean;
+    isError: boolean;
+    headline: string;
+    text: string;
+    toolSummary?: string;
+  }
+
+  const events: UnifiedEvent[] = [];
+  const coordModel = th?.model_alias || th?.model || lr?.coord_model || "";
+  const coordLabel = th?.title || "Coordinator";
+  const coordActive = isRunningStatus(th?.status);
+
+  msgs.forEach((m, i) => {
+    const mt = m.mtime || parseIsoSec(m.ts) || 0;
+    if (m.role === "assistant") {
+      const txt = (m.text || "").trim();
+      const tcCount = Array.isArray(m.tool_calls) ? m.tool_calls.length : 0;
+      if (!txt && tcCount === 0) return;
+      if (!txt && tcCount > 0 && laneStreamFilter !== "all") return;
+      const toolSum = tcCount > 0 ? m.tool_calls!.map((tc) => tc.name || "tool").slice(0, 4).join(", ") : "";
+      const hl = txt ? txt.split("\n").find((l) => l.trim().length > 6)?.replace(/^[#>*\-\s]+/, "").slice(0, 170) || txt.slice(0, 170) : `Tool calls: ${toolSum}`;
+      events.push({
+        key: `coord:${i}:${mt}`,
+        mtime: mt,
+        ts: m.ts || "",
+        agentId: laneId,
+        agentLabel: coordLabel,
+        source: "agy",
+        kind: "coord",
+        depthTag: "d0·COORD",
+        model: m.model || coordModel,
+        isActive: coordActive,
+        isResult: tcCount === 0 && txt.length >= 40,
+        isError: false,
+        headline: hl,
+        text: txt || `Tool calls: ${toolSum}`,
+        toolSummary: toolSum,
+      });
+    } else if (m.role === "system" && m.system_kind === "peer_message") {
+      events.push({
+        key: `peer:${i}:${mt}`,
+        mtime: mt,
+        ts: m.ts || "",
+        agentId: m.sender_id || `peer-${i}`,
+        agentLabel: m.sender_label || "Peer",
+        source: "agy",
+        kind: "peer",
+        depthTag: "PEER",
+        model: m.sender_model || m.model || "",
+        isActive: false,
+        isResult: true,
+        isError: false,
+        headline: (m.text || "").split("\n")[0]?.slice(0, 170) || "",
+        text: m.text || "",
+      });
+    } else if (m.role === "system" && m.is_error) {
+      events.push({
+        key: `cerr:${i}:${mt}`,
+        mtime: mt,
+        ts: m.ts || "",
+        agentId: laneId,
+        agentLabel: coordLabel,
+        source: "agy",
+        kind: "coord",
+        depthTag: "d0·ERR",
+        model: coordModel,
+        isActive: false,
+        isResult: false,
+        isError: true,
+        headline: (m.text || "").slice(0, 170),
+        text: m.text || "",
+      });
+    }
+  });
+
+  subEvents.forEach((se, i) => {
+    events.push({
+      key: `sub:${se.agent_id}:${i}:${se.mtime || 0}`,
+      mtime: se.mtime || parseIsoSec(se.ts) || 0,
+      ts: se.ts || "",
+      agentId: se.agent_id,
+      agentLabel: se.agent_title || se.agent_role || se.agent_id.slice(0, 8),
+      source: "agy",
+      kind: "subagent",
+      depthTag: se.agent_kind === "swarm_worker" ? "d1·SWARM" : "d1·SUB",
+      model: se.model || "",
+      isActive: Boolean(se.active),
+      isResult: Boolean(se.is_result),
+      isError: Boolean(se.is_error),
+      headline: se.headline || se.text.slice(0, 170),
+      text: se.text || "",
+      toolSummary: se.tool_summary,
+    });
+  });
+
+  localWorkers.forEach((w, i) => {
+    const stLow = (w.status || "").toLowerCase();
+    const isAct = isRunningStatus(w.status);
+    const isErr = stLow === "error" || stLow === "timeout" || stLow === "failed";
+    const isRes = stLow === "done" || stLow === "turn_cap";
+    const matchAg = agents.find((a) => a.id === w.id);
+    const txt = (w.latest_output || "").trim() || `${w.role || w.source} (${w.status})`;
+    events.push({
+      key: `lw:${w.id}:${i}`,
+      mtime: w.mtime || parseIsoSec(w.updated_utc) || 0,
+      ts: w.updated_utc || "",
+      agentId: w.id,
+      agentLabel: w.title || w.id,
+      source: w.source,
+      kind: "local",
+      depthTag: `d${matchAg?.depth || 1}·${(w.source || "mcp").toUpperCase()}`,
+      model: w.model || "",
+      tokS: w.tok_s ?? null,
+      isActive: isAct,
+      isResult: isRes,
+      isError: isErr,
+      headline: matchAg?.latest_headline || txt.split("\n")[0]?.slice(0, 170) || "",
+      text: txt,
+    });
+  });
+
+  swarmPosts.forEach((p, i) => {
+    events.push({
+      key: `brd:${p.seq || i}`,
+      mtime: p.mtime || parseIsoSec(p.ts) || 0,
+      ts: p.ts || "",
+      agentId: `board:${p.agent}`,
+      agentLabel: `@${p.agent}`,
+      source: "agy",
+      kind: "board",
+      depthTag: `BOARD #${p.seq || i + 1}`,
+      model: p.model || "",
+      isActive: false,
+      isResult: Boolean(p.is_done),
+      isError: /blocked|fail|error/i.test(p.text || ""),
+      headline: (p.text || "").split("\n")[0]?.slice(0, 170) || "",
+      text: p.text || "",
+    });
+  });
+
+  const filtered = events.filter((ev) => {
+    if (laneStreamAgentFilter !== "all" && ev.agentId !== laneStreamAgentFilter) return false;
+    if (laneStreamFilter === "active") return ev.isActive;
+    if (laneStreamFilter === "results") return ev.isResult;
+    if (laneStreamFilter === "errors") return ev.isError;
+    if (laneStreamFilter === "local") return ev.kind === "local";
+    if (laneStreamFilter === "board") return ev.kind === "board";
+    return true;
+  });
+
+  filtered.sort((a, b) => (laneStreamNewestFirst ? b.mtime - a.mtime : a.mtime - b.mtime));
+  const capped = filtered.slice(0, 160);
+
+  const activeAgentObj = laneStreamAgentFilter !== "all" ? agents.find((a) => a.id === laneStreamAgentFilter) : null;
+  const filterBar = `
+    <div class="lr-filter-bar">
+      <div class="view-pills">
+        <button type="button" class="view-pill ${laneStreamFilter === "all" ? "is-active" : ""}" data-lane-filter="all">All (${events.length})</button>
+        <button type="button" class="view-pill ${laneStreamFilter === "active" ? "is-active" : ""}" data-lane-filter="active">⚡ Active</button>
+        <button type="button" class="view-pill ${laneStreamFilter === "results" ? "is-active" : ""}" data-lane-filter="results">✓ Results</button>
+        <button type="button" class="view-pill ${laneStreamFilter === "errors" ? "is-active" : ""}" data-lane-filter="errors">✖ Errors</button>
+        <button type="button" class="view-pill ${laneStreamFilter === "local" ? "is-active" : ""}" data-lane-filter="local">⚙ Local (${localWorkers.length})</button>
+        <button type="button" class="view-pill ${laneStreamFilter === "board" ? "is-active" : ""}" data-lane-filter="board">📌 Board (${swarmPosts.length})</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px">
+        ${
+          activeAgentObj
+            ? `<button type="button" class="btn-mini is-on" data-lane-agent="all">✕ ${esc(activeAgentObj.title.slice(0, 26))}</button>`
+            : ""
+        }
+        <button type="button" class="btn-mini" data-lane-sort="toggle" title="Toggle stream order">${laneStreamNewestFirst ? "Newest First ▾" : "Chronological ▴"}</button>
+      </div>
+    </div>`;
+
+  const liveTop = [renderLiveStreamCard(ls, th), renderActiveWorkerStreams(aws)].filter(Boolean).join("");
+
+  const cardsHtml =
+    capped.length === 0
+      ? `<div class="empty-state" style="padding:22px">No events match the current filter.</div>`
+      : capped
+          .map((ev) => {
+            const expKey = `ls_ev:${ev.key}`;
+            const isExp = expandedCollapseIds.has(expKey);
+            const isLong = ev.text.length > 360 || ev.text.split("\n").length > 5;
+            const kindCls =
+              ev.isError
+                ? "ev-err"
+                : ev.kind === "coord"
+                ? "ev-coord"
+                : ev.kind === "local"
+                ? "ev-local"
+                : ev.kind === "board"
+                ? "ev-board"
+                : ev.kind === "peer"
+                ? "ev-peer"
+                : "ev-sub";
+            const previewText = isExp || !isLong ? ev.text : ev.text.slice(0, 340).trimEnd() + "…";
+            const tokChip =
+              typeof ev.tokS === "number" && ev.tokS > 0
+                ? `<span class="toks-badge" style="font-size:10px">⚡ ${ev.tokS.toFixed(0)} t/s</span>`
+                : "";
+            return `
+              <div class="lr-ev-card ${kindCls}">
+                <div class="lr-ev-head">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">
+                    <span class="chip mono lr-depth-tag">${esc(ev.depthTag)}</span>
+                    <strong class="lr-ev-agent">${esc(ev.agentLabel)}</strong>
+                    ${ev.model ? `<span class="chip chip-model" title="${esc(ev.model)}">${esc(shortModelName(ev.model))}</span>` : ""}
+                    ${tokChip}
+                    ${ev.isError ? `<span class="pill pill-down" style="font-size:9.5px;padding:0 5px">ERROR</span>` : ev.isResult ? `<span class="pill pill-up" style="font-size:9.5px;padding:0 5px">RESULT</span>` : ""}
+                    ${ev.toolSummary ? `<span class="chip mono" style="font-size:10px;color:#fcd34d">⚙ ${esc(ev.toolSummary)}</span>` : ""}
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                    <span class="turn-ts">${esc((ev.ts || "").replace("T", " ").slice(0, 19) || fmtAge(ev.mtime))}</span>
+                    ${
+                      ev.kind === "subagent" || ev.kind === "local"
+                        ? `<button type="button" class="btn-mini" data-jump-src="${esc(ev.source)}" data-jump-id="${esc(ev.agentId)}" title="Open dedicated conversation">↗</button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+                <div class="lr-ev-body">${renderMarkdownSafe(previewText)}</div>
+                ${
+                  isLong
+                    ? `<div class="lr-ev-foot"><button type="button" class="btn-mini" data-collapse-key="${esc(expKey)}">${isExp ? "Collapse ▴" : `Expand full output (${fmtChars(ev.text.length)}) ▾`}</button></div>`
+                    : ""
+                }
+              </div>`;
+          })
+          .join("");
+
+  return `${summaryHeader}${filterBar}${liveTop}<div class="lr-stream-list">${cardsHtml}</div>`;
+}
+
 function renderRightStream(forceScrollBottom = false): void {
   const stream = document.getElementById("chat-stream");
   if (!stream || activeView !== "workspace") return;
@@ -2614,7 +3332,13 @@ function renderRightStream(forceScrollBottom = false): void {
   let html = "";
   let newKey = "";
 
-  if (rightSelection === "consolidated") {
+  if (rightSelection === "lanes_rollup") {
+    const lrSig = allLanesRollup
+      ? `${allLanesRollup.updated_utc || ""}:${allLanesRollup.lane_count}:${allLanesRollup.total_active}:${allLanesFilter}:${expandedCollapseIds.size}`
+      : `loading:${allLanesLoading}`;
+    newKey = `lanes_rollup:${lrSig}`;
+    html = renderAllLanesRollupHtml();
+  } else if (rightSelection === "consolidated") {
     if (legacyMode) {
       html = `
         <div class="empty-state">
@@ -2688,6 +3412,13 @@ function renderRightStream(forceScrollBottom = false): void {
     if (!legacyMode && (!selectedDetail || selectedDetail.id !== selectedThreadId)) {
       html = `<div class="empty-state">Loading conversation turns…</div>`;
       newKey = `loading:${selectedThreadId}`;
+    } else if (detailViewMode === "lane_stream" && selectedSource === "agy") {
+      const lr = selectedDetail?.lane_rollup;
+      const ls = selectedDetail?.live_stream;
+      const aws = selectedDetail?.active_worker_streams || [];
+      const awsSig = aws.map((w) => `${w.id}:${w.thinking.length}:${w.text.length}:${w.active_tool}:${w.live_tok_s ?? ""}`).join("|");
+      newKey = `lstream:${selectedThreadId}:${lr?.total_agents ?? 0}:${lr?.active_count ?? 0}:${lr?.subagent_events?.length ?? 0}:${msgs.length}:${swarmPosts.length}:${localWorkers.length}:${laneStreamFilter}:${laneStreamAgentFilter}:${laneStreamNewestFirst}:${laneRosterShowAll}:${expandedCollapseIds.size}:${ls?.is_streaming ? `${ls.thinking.length}:${ls.text.length}:${ls.active_tool}` : "0"}:${awsSig}`;
+      html = renderLaneStreamHtml(th, lr, msgs, swarmPosts, localWorkers, ls, aws, laneId);
     } else if (detailViewMode === "swarm_board" && selectedSource === "agy") {
       const agents = new Map<string, number>();
       for (const p of swarmPosts) {
@@ -2755,6 +3486,21 @@ function renderRightStream(forceScrollBottom = false): void {
       newKey = `th:${selectedThreadId}:${detailViewMode}:${msgs.length}:${swarmPosts.length}:${localWorkers.length}:${expandedCollapseIds.size}:${showAllThinking}:${isLinkedToChat()}:${ls?.is_streaming ? `${ls.thinking.length}:${ls.text.length}:${ls.active_tool}:${ls.live_tok_s}` : "0"}:${awsSig}`;
 
       const renderedChunks: string[] = [];
+      const lrBanner = selectedDetail?.lane_rollup;
+      if (selectedSource === "agy" && lrBanner && lrBanner.total_agents > 1 && detailViewMode === "unified") {
+        renderedChunks.push(`
+          <div class="lr-pulse-banner">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+              <strong style="color:#bae6fd">⚡ Lane Swarm Pulse:</strong>
+              <span><strong>${lrBanner.total_agents}</strong> agents</span>
+              ${lrBanner.active_count > 0 ? `<span class="pill pill-up" style="font-size:10px;padding:0 6px">${lrBanner.active_count} active</span>` : ""}
+              ${lrBanner.error_count > 0 ? `<span class="pill pill-down" style="font-size:10px;padding:0 6px">${lrBanner.error_count} err</span>` : ""}
+              ${lrBanner.total_local_tok_s > 0 ? `<span class="toks-badge" style="font-size:10px">⚡ ${lrBanner.total_local_tok_s.toFixed(0)} t/s</span>` : ""}
+              <span style="font-size:11.5px;color:var(--fg-secondary)">See all subagents, local workers &amp; board posts interleaved in one view</span>
+            </div>
+            <button type="button" class="btn btn-sm btn-primary" data-view-mode="lane_stream">Open ⚡ Lane Stream →</button>
+          </div>`);
+      }
       let ti = 0;
       while (ti < timeline.length) {
         const item = timeline[ti];
@@ -2810,6 +3556,9 @@ function renderRightStream(forceScrollBottom = false): void {
     }
   }
 
+  const isTopFirstView =
+    rightSelection === "lanes_rollup" ||
+    (rightSelection === "thread" && detailViewMode === "lane_stream" && laneStreamNewestFirst);
   const prevCount = lastMessageCount;
   const curCount = (selectedDetail?.messages?.length || 0) + (selectedDetail?.swarm_board?.length || 0) || consolidatedOutputs.length;
   const changed = newKey !== lastRenderedStreamKey || stream.innerHTML === "";
@@ -2818,7 +3567,10 @@ function renderRightStream(forceScrollBottom = false): void {
     lastMessageCount = curCount;
     const prevScrollTop = stream.scrollTop;
     stream.innerHTML = html;
-    if (stickToBottom || forceScrollBottom) {
+    if (isTopFirstView) {
+      stream.scrollTop = forceScrollBottom ? 0 : prevScrollTop;
+      showNewOutputPill = false;
+    } else if (stickToBottom || forceScrollBottom) {
       stream.scrollTop = stream.scrollHeight;
       showNewOutputPill = false;
     } else {
@@ -2829,7 +3581,7 @@ function renderRightStream(forceScrollBottom = false): void {
 
   const jumpPill = document.getElementById("jump-bottom-pill");
   if (jumpPill) {
-    jumpPill.style.display = showNewOutputPill && !stickToBottom ? "inline-flex" : "none";
+    jumpPill.style.display = !isTopFirstView && showNewOutputPill && !stickToBottom ? "inline-flex" : "none";
   }
 }
 
@@ -3037,7 +3789,7 @@ function renderFleetSection(): void {
           <span class="kpi-sub">Local CLI &amp; subagents</span>
         </div>
       </div>`
-    : `<div class="panel"><div class="empty-state">Probing local &amp; Delta engines…</div></div>`;
+    : `<div class="panel"><div class="empty-state">Probing local serving engines…</div></div>`;
 
   const enginesHtml = snap
     ? `<div class="engine-grid">${snap.engines.map(renderEngineCard).join("")}</div>`
@@ -3121,7 +3873,7 @@ function renderFleetSection(): void {
     <div class="fleet-scroll">
       ${kpis}
       <div>
-        <div class="section-head"><span class="section-title">Dual-GPU &amp; Delta Local Serving Engines</span></div>
+        <div class="section-head"><span class="section-title">Local Serving Engines</span></div>
         ${enginesHtml}
       </div>
       <div class="panel">
@@ -3363,7 +4115,11 @@ function renderAll(): void {
             <input type="text" id="sb-search-input" class="sb-search" placeholder="Filter AGY, swarms, workers… (/)" value="${esc(searchQuery)}" />
           </div>
           <div class="sb-pinned">
-            <button type="button" class="pinned-item is-active" id="btn-consolidated-pinned">
+            <button type="button" class="pinned-item is-active" id="btn-lanes-rollup-pinned">
+              <span>🌐 All Lanes Roll-Up</span>
+              <span class="chip lanes-rollup-cnt">Live</span>
+            </button>
+            <button type="button" class="pinned-item" id="btn-consolidated-pinned">
               <span>★ Consolidated Outputs</span>
               <span class="chip">All</span>
             </button>
@@ -3595,6 +4351,51 @@ function bindGlobalEvents(): void {
       return;
     }
 
+    const allLanesFiltBtn = target.closest("[data-all-lanes-filter]") as HTMLElement | null;
+    if (allLanesFiltBtn) {
+      allLanesFilter = (allLanesFiltBtn.getAttribute("data-all-lanes-filter") || "all") as AllLanesFilter;
+      renderRightStream(false);
+      return;
+    }
+
+    const openLaneStreamBtn = target.closest("[data-open-lane-stream]") as HTMLElement | null;
+    if (openLaneStreamBtn) {
+      const lid = openLaneStreamBtn.getAttribute("data-open-lane-stream") || "";
+      if (lid) {
+        userCollapsedAgy.delete(lid);
+        selectThread("agy", lid, "lane_stream");
+      }
+      return;
+    }
+
+    const laneFiltBtn = target.closest("[data-lane-filter]") as HTMLElement | null;
+    if (laneFiltBtn) {
+      laneStreamFilter = (laneFiltBtn.getAttribute("data-lane-filter") || "all") as LaneStreamFilter;
+      renderRightStream(false);
+      return;
+    }
+
+    const laneAgBtn = target.closest("[data-lane-agent]") as HTMLElement | null;
+    if (laneAgBtn) {
+      laneStreamAgentFilter = laneAgBtn.getAttribute("data-lane-agent") || "all";
+      renderRightStream(false);
+      return;
+    }
+
+    const laneSortBtn = target.closest("[data-lane-sort]") as HTMLElement | null;
+    if (laneSortBtn) {
+      laneStreamNewestFirst = !laneStreamNewestFirst;
+      renderRightStream(false);
+      return;
+    }
+
+    const laneMoreBtn = target.closest("[data-lane-roster-more]") as HTMLElement | null;
+    if (laneMoreBtn) {
+      laneRosterShowAll = laneMoreBtn.getAttribute("data-lane-roster-more") === "1";
+      renderRightStream(false);
+      return;
+    }
+
     const threadBtn = target.closest("[data-thread-id]") as HTMLElement | null;
     if (threadBtn) {
       const src = threadBtn.getAttribute("data-thread-src") || "mcp";
@@ -3602,7 +4403,7 @@ function bindGlobalEvents(): void {
       if (src === "agy") {
         userCollapsedAgy.delete(tid);
       }
-      selectThread(src, tid, "unified");
+      selectThread(src, tid);
       return;
     }
 
@@ -3617,8 +4418,9 @@ function bindGlobalEvents(): void {
     const viewBtn = target.closest("[data-view-mode]") as HTMLElement | null;
     if (viewBtn) {
       detailViewMode = (viewBtn.getAttribute("data-view-mode") || "unified") as DetailViewMode;
+      lastRenderedStreamKey = "";
       renderRightHeader();
-      renderRightStream(false);
+      renderRightStream(true);
       return;
     }
 
@@ -3703,6 +4505,15 @@ function bindGlobalEvents(): void {
         break;
       case "btn-new-chat":
         startNewLocalChat();
+        break;
+      case "btn-lanes-rollup-pinned":
+        selectLanesRollup();
+        break;
+      case "btn-refresh-lanes-rollup":
+        void loadAllLanesRollup(false).then(() => {
+          renderRightHeader();
+          renderRightStream(false);
+        });
         break;
       case "btn-consolidated-pinned":
         selectConsolidated();
@@ -3945,13 +4756,16 @@ async function boot(): Promise<void> {
 
     if (caps?.serverTools) {
       await loadThreads(true);
+      await loadAllLanesRollup(true);
       await loadConsolidatedOutputs(true);
       await refreshModels(true);
       if (isLinkedToChat()) {
         await refreshSubagentJobs(false);
       }
       renderWorkspaceParts();
-      scrollStreamToBottom(false);
+      if (rightSelection !== "lanes_rollup") {
+        scrollStreamToBottom(false);
+      }
       schedulePolling();
     }
   } catch (err) {
