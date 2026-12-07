@@ -108,6 +108,9 @@ Full methodology, per-task deterministic oracle tables, and statistical CIs: **[
    - **All-Lanes Executive Roll-Up & Unified Per-Lane Stream (`🌐 All Lanes Roll-Up` / `⚡ Lane Stream`):** Aggregates Coordinator + all Subagents (`d=1`/`d=2`) + local workers + Swarm Board posts into one filterable chronological/newest-first stream — in **AGY App**, **any Web Browser (`http://127.0.0.1:8791/app`)**, **Electron Desktop (`electron-app/`)**, or **any terminal (`local-subagent-ctl lanes` / `stream --follow`)**.
    - **1-Line Multi-CLI Setup (`local-subagent-ctl setup-cli`):** Prints or safely configures (with `.bak` backups on `--apply`) Claude Code, Codex CLI, Gemini CLI, AGY App, Cursor, OpenCode, and Pi.
 
+4. **Reusable Four-Track Parallel Swarm Harness (`mcp-server/four_track_harness.py`, `local-four-track`):**
+   - One-command multi-wave DAG harness (`local-four-track init-spec|validate|run|quick` or `local-subagent-ctl four-track ...`) with file-safe prompts, pre-flight Kahn DAG + disjoint `owned_files` collision guard, strict per-model effort validation, automatic `explorer -> auditor` capability routing, cross-card verifier handoff, bounded 1-shot self-healing retry on raw `<tool_call>` leaks / verifier theater, and unified SHA-256 receipts. See **[`docs/FOUR_TRACK_RECIPE.md`](docs/FOUR_TRACK_RECIPE.md)**.
+
 ## Universal Any-CLI Workflow (Claude Code, Codex, Gemini CLI, Pi, OpenCode, Cursor, Terminal & Browser)
 
 ### Setup Any CLI (`--apply` to write with `.bak` backups; omit for dry-run)

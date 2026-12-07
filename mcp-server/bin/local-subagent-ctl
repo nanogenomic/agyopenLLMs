@@ -452,6 +452,13 @@ async def _dispatch(args: argparse.Namespace) -> int:
         )
         return _print_result(res, args.json)
 
+    if args.cmd == "four-track":
+        import four_track_harness as fth  # noqa: E402
+        forwarded = list(args.four_track_args or [])
+        if forwarded and forwarded[0] == "--":
+            forwarded = forwarded[1:]
+        return await asyncio.to_thread(fth.main, forwarded)
+
     if args.cmd == "fanout":
         raw = Path(args.tasks_json).read_text(encoding="utf-8") if Path(args.tasks_json).is_file() else args.tasks_json
         tasks = json.loads(raw)
@@ -630,6 +637,9 @@ def build_parser() -> argparse.ArgumentParser:
     pmt.add_argument("--parent-conv-id", default=None)
     pmt.add_argument("--wait", action="store_true", default=False)
     pmt.add_argument("--timeout", type=int, default=600)
+
+    pft = sub.add_parser("four-track", help="Reusable multi-wave 4-track Qwen4/Flash-Next harness (init-spec|validate|run|quick)")
+    pft.add_argument("four_track_args", nargs=argparse.REMAINDER, help="Arguments forwarded to local-four-track")
 
     pf = sub.add_parser("fanout", help="Spawn async multi-card batch (up to 64 tasks, concurrency=0 auto-scales across all cards)")
     pf.add_argument("--tasks-json", required=True, help="JSON string or path to JSON array")

@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Contributors. Licensed under the Apache-2.0 License.
+"""Executable entrypoint for the reusable Four-Track Local Swarm Harness."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+LIB_DIR = Path(os.environ.get("LOCAL_LLM_SWARM_LIB_DIR", str(Path(__file__).resolve().parent.parent)))
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import four_track_harness  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(four_track_harness.main())
