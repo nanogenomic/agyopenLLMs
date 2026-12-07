@@ -56,16 +56,33 @@ Real UTC-timestamped Gantt execution trees on Task T5 (Multi-File Forensic Triag
   - Initially capping local tests at `16k–32k` tokens (and sending `reasoning_effort` top-level instead of inside `chat_template_kwargs`) caused `13/14` local misses to hit `finish_reason="length"` truncations (`Qwen4-35B` appeared capped at `17/20`).
   - Re-running with true model output ceilings (**`131,072`** on `Qwen4-35B`, **`65,536`** on `Flash-Next`) and proper `chat_template_kwargs.reasoning_effort` rescued `7` truncated runs — including **`Qwen4-35B XHigh` solving `I01` cleanly at `95,313` coherent thinking tokens** and **`Qwen4-35B Low` solving `H03` at `40,132` tokens**!
   - **Uncapped Local Scores:** **Flash-Next (`:8012`)**: `18/20` (`low`), `19/20` (`med`), **`20/20` (`xhigh`)** · **Qwen4-35B (`:8014`)**: **`19/20` (`low`, `8/8` T2 Frontier!)**, `17/20` (`high`), **`20/20` (`xhigh`)** — matching Cloud Neon & Hydrogen (`20/20`) while paying a **`3–6×` thinking-token verbosity tax** (`7.8k–12.7k` vs. `2.0k–2.4k` tok/problem).
-  - Because genuine deep reasoning can legitimately exceed `32k` tokens, `agyopenLLMs` keeps output ceilings uncapped (`131K` Qwen4 / `65K` Flash-Next in `pi`, **`65,536`** default in `handoff_backends.py`) and enforces `chat_template_kwargs.reasoning_effort` across SGLang endpoints while defaulting fast tool-loop workers to `low`/`high` instead of `xhigh`.
+  - Because genuine deep reasoning can legitimately exceed `32k` tokens, `agyopenLLMs` keeps output ceilings uncapped (**`262,144` / 256K output, up to 128K thinking** on `Qwen4-35B` and **`65,536`** on `Flash-Next` in `pi`; **`65,536`** default in `handoff_backends.py`) and enforces `chat_template_kwargs.reasoning_effort` across SGLang endpoints while defaulting fast tool-loop workers to `low`/`high` instead of `xhigh`.
 
-### 4. Empirically Optimal Routing Protocol Matrix
+### 4. Interleaved Mid-Thinking Async Subagent Spawning (`preserve_thinking=true` + `wait=False`)
+
+![Interleaved Mid-Thinking Async Subagent Spawning](assets/midthink_interleaved_bench.png)
+
+Instead of burning `40k–95k` thinking tokens solo or blocking synchronously on `--wait`, `orchestrator_engine.py` uses **native interleaved thinking + non-blocking async dispatch** (`local_fleet_spawn` / `local_fleet_fanout(wait=false)` → keep reasoning in the next `<think>` turn while workers execute across GPUs → join via `local_fleet_wait`), preserving **`86–99.5%` SGLang radix KV cache hits** across turns:
+- **Pure-LLM Cross-Card Interleaved (`M2: Flash-Next Med → async Qwen4 subs`, zero Python):** **`4/4 (100%)`** on the 4 hardest problems (`I01`, `I12`, `H01`, `H03`), rescuing `I01` (`97.8%` KV hit) nearly **`2×` faster** than `Qwen4 XHigh` solo (`303s` vs `580s`, `48.7k` vs `95.3k` tok).
+- **Mid-Thinking + Async Sandboxed Python Verifier (`M4: Flash-Next Low + async Python`):** **`4/4 (100%)`** across all 4 hardest problems in **`132.7s` total** and just **`11,225` total tokens** (`2.8k` tok/problem, **`94.2%` mean KV hit**) — **`21.7×` faster (`580s → 26.8s`) and `44.5×` fewer tokens (`95.3k → 2.1k`) on `I01`**!
+
+### 5. Per-Agent Capability Matrix & Optimal Combinatorial Workflows
+
+| Model / Engine | Native Superpower | Empirically Verified Best Role | Avoid / Watch Out |
+|---|---|---|---|
+| **Gemini 4 Neon (`XHigh`)** | Frontier architecture, deep multi-repo planning (`20/20`, `2.4k–7.9k` tok/q) | **`d=0` Root Coordinator** supervising `Qwen4` (`N2`/`N4v`) or `Hydrogen` (`C3h`) subagents | Spawning `Neon → Neon XHigh` (`297s`, `7.2×` higher cloud spend than `N2`) |
+| **Gemini 4 Hydrogen (`Low`/`Med`/`High`)** | Highest cloud speed/token efficiency (`20/20` at `2.0k` tok/q; `35s` solo, `8.0/8` Astra) | **Solo fast cloud tasks**, **`d=1` cloud subagents (`C3h`/`C3m`)**, or cheap **`Low` Handoff-Daemon** supervising local swarms | `Hydrogen XHigh` as a subagent (`66.1k` tok, worse quality `6.55` than `High` `6.72`) |
+| **`Qwen4-35B-A3B` (GPU1 `:8014`, 32 slots, 1M ctx, 256K out / 128K think)** | `207–318 tok/s` (`DFlash2 B=8`), **`0` XML tool leaks**, `2.2%` crash rate, `20/20` uncapped at `XHigh` | **Default `$0` `d=1`/`d=2` implementer, live-bash verifier, explorer (`low`), and parallel fanout workhorse (`N2`, `N4v`, `F3`)** | Artificial `16k–32k` caps or top-level `reasoning_effort` (must use `chat_template_kwargs`) |
+| **`Qwen3.8-Flash-Next` (GPU2 `:8012`, 8 slots, 2M ctx + Vision)** | Native vision, `2M` ctx, **`4/4` (`100%`) interleaved tool-planning discipline** (`94.2%` KV hit, `11.2k` tok on `M4`), `20/20` at `XHigh` | **Pure-local `$0` `d=0` Root Orchestrator (`F3`, `M2`)**, **Mid-Think + Python Verifier Solver (`M4`)**, **Vision/PDFs**, **`>256K` long-context** | Middle `d=1` router under a Cloud root (`N5`) or deep recursive tool leaves (`F1`/`F4`: `25–35` XML leaks, slower) |
+| **Sandboxed Python / Live-Bash Verifier Subagent (`$0` CPU)** | Deterministic exact arithmetic, symbolic/combinatorial checks, real `pytest --cache-clear` + mutation guard | **Async mid-thinking verification (`M4`: `21–44×` speedup/token drop)** & **`role="verifier"` (`+3.24` Astra lift, `-31%` tok)** | Static read-only verification without `bash` (causes `2.43/8` verifier theater) |
 
 | Use Case | Recommended Stack & Effort | Why |
 |---|---|---|
 | **Cloud Coordinator → Parallel Local Subagents (Default, ~85–90% of work)** | **`Cloud Main → Qwen4-35B (High)` (`N2`)** | `7.22/8` Astra, `94.4%` pass, `133s`, `0` XML leaks — beats `Cloud→Cloud XHigh` at **`7.2×` fewer cloud tokens** |
 | **Cloud Coordinator → 3-Tier Deep Local Tree** | **`Cloud Main → Qwen4 (High) → Qwen4 (High)` w/ Live Bash Verifier (`N4v`)** | `6.36/8` Astra, `252s`, `0` leaks, zero `d=1→d=2` decay (`+3.24` verifier lift). Skip middle Flash-Next under a cloud root. |
-| **Pure `$0` Local 3-Tier Swarm (No Cloud Brain)** | **`cooperative_dual`: `Flash-Next (Med, d=0)` → `Qwen4 (High, d=1/d=2)` (`F3`)** | Flash-Next supplies `20/20` root planning while Qwen4 executes fast with `0` leaks & `0%` timeouts |
-| **Hard Closed-Book Reasoning / Vision / `>256K` Context** | **`Qwen4-35B (XHigh, 131K cap)`** or **`Flash-Next (XHigh, 65K cap)`** *(vision/`>256K` → Flash-Next)* | Both hit **`20/20 (100%)`** uncapped (`chat_template_kwargs.reasoning_effort`); never cap hard reasoning at `16k–32k` |
+| **Pure `$0` Local 3-Tier Swarm (No Cloud Brain)** | **`cooperative_dual`: `Flash-Next (Med, d=0)` → `Qwen4 (High, d=1/d=2)` (`F3` / `M2`)** | Flash-Next supplies `20/20` interleaved planning (`4/4` on `M2`) while Qwen4 executes fast with `0` leaks & `0%` timeouts |
+| **Hard Quantitative / Algorithmic / Exact-Math Problem (`$0` Local)** | **`Flash-Next (Low)` + Async Sandboxed Python Verifier (`M4`)** *(or `Qwen4 XHigh` 256K/128K if pure closed-book)* | `M4` solves `4/4` hardest problems in `133s` / `11.2k` tok (`94.2%` KV hit) — `21.7×` faster & `44.5×` leaner than closed-book thinking |
+| **Vision, PDFs, or `>256K` Context** | **`Flash-Next (Med/XHigh, 65K cap)`** | Native vision tower + `2M` context window |
 | **Automated Verification (`d=1`/`d=2`)** | **`role="verifier"` (`allow_verify_bash=True`) + `--done-check`** | Read-only live `bash` + workspace-mutation guard eliminates static verifier theater (`0` workspace mutations) |
 
 Full methodology, per-task deterministic oracle tables, and statistical CIs: **[`BENCHMARKS.md`](BENCHMARKS.md)**.
