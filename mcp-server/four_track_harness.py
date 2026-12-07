@@ -604,7 +604,8 @@ def run_gestalt_prove(
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[four_track_harness] gestalt-check execution failed: {exc}", file=sys.stderr)
         return {
             "ran": True,
             "passed": False,
@@ -616,10 +617,13 @@ def run_gestalt_prove(
     elapsed_s = round(time.perf_counter() - t0, 2)
     parsed: Any = None
     parse_error: Optional[str] = None
-    try:
-        parsed = json.loads((proc.stdout or "").strip())
-    except (json.JSONDecodeError, ValueError) as parse_exc:
-        parse_error = str(parse_exc)
+    raw_out = (proc.stdout or "").strip()
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+        except (json.JSONDecodeError, ValueError) as parse_exc:
+            parse_error = str(parse_exc)
+            print(f"[four_track_harness] gestalt-check stdout JSON parse failed: {parse_error}", file=sys.stderr)
 
     return {
         "ran": True,
