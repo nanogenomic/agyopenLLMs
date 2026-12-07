@@ -534,10 +534,11 @@ function threadStatusPill(st?: string): string {
 
 function tierBadge(tier: string): string {
   const t = (tier || "").toLowerCase();
-  if (t === "tier3") return `<span class="pill pill-violet">TIER 3</span>`;
-  if (t.startsWith("tier2")) return `<span class="pill pill-accent">TIER 2</span>`;
-  if (t === "tier1") return `<span class="pill pill-up">TIER 1</span>`;
-  if (t === "vision") return `<span class="pill pill-opt">VISION</span>`;
+  if (t === "tier3") return `<span class="pill pill-violet">2M FLAGSHIP</span>`;
+  if (t.startsWith("tier2")) return `<span class="pill pill-accent">32-SLOT WORKHORSE</span>`;
+  if (t === "tier1") return `<span class="pill pill-up">FAST-1.7B · OPT</span>`;
+  if (t === "vision") return `<span class="pill pill-opt">VISION · OPT</span>`;
+  if (t === "cascade") return `<span class="pill pill-accent">CASCADE ROUTER</span>`;
   return `<span class="pill pill-accent">${esc(t.toUpperCase() || "LOCAL")}</span>`;
 }
 
@@ -808,7 +809,7 @@ const fallbackThreads: FallbackThread[] = [];
 // Composer state
 let composerText = "";
 let composerMode: "reply" | "spawn_child" | "new_chat" = "new_chat";
-let compExecMode: "auto" | "orchestrate" | "single" = "auto";
+let compExecMode: "auto" | "orchestrate" | "single" | "midthink" = "auto";
 let compModel = "auto";
 let compEffort = "auto";
 let compBackend = "pi";
@@ -837,7 +838,7 @@ let gestaltError = "";
 
 // Swarm modal state
 let swarmModalOpen = false;
-let swarmLaunchMode: "orchestrate" | "fanout" = "orchestrate";
+let swarmLaunchMode: "orchestrate" | "midthink" | "fanout" = "orchestrate";
 let swarmObjectiveText = "";
 let swarmTasksText =
   "Audit code quality, error handling, and security edge cases.\nCheck test coverage and identify missing unit/integration tests.\nReview performance bottlenecks and concurrency safety.";
@@ -1791,6 +1792,50 @@ async function handleStopThread(jobId: string): Promise<void> {
 
 async function handleSpawnSwarmSubmit(): Promise<void> {
   if (isSpawningSwarm) return;
+  if (swarmLaunchMode === "midthink") {
+    const obj = swarmObjectiveText.trim() || composerText.trim();
+    if (!obj) {
+      lastError = "Enter a task/objective for Mid-Think Fork.";
+      renderErrorBanner();
+      return;
+    }
+    isSpawningSwarm = true;
+    renderSwarmModal();
+    try {
+      const args: Record<string, unknown> = {
+        task: obj,
+        model: swarmOrchModel === "auto" ? "flash-next" : swarmOrchModel,
+        effort: swarmOrchEffort === "auto" ? "low" : swarmOrchEffort,
+        cross_model: swarmModel || "auto",
+        max_rounds: 5,
+        allow_python: true,
+        cwd: swarmCwd.trim() || ".",
+        wait: false,
+        timeout_s: 600,
+      };
+      if (swarmAttachCurrentParent && selectedThreadId && selectedSource === "agy") {
+        args.parent_lane = selectedDetail?.thread?.agy_lane_id || selectedThreadId;
+      }
+      const res = await callToolBounded("local_swarm_midthink", args);
+      const sc = (res?.structuredContent || {}) as Record<string, any>;
+      if (res?.isError || !sc?.job_id) {
+        lastError = String(sc?.error || "Mid-Think Fork launch failed");
+        renderErrorBanner();
+      } else {
+        swarmModalOpen = false;
+        showToast(`Mid-Think Fork ${sc.job_id} (${sc.model || args.model})`);
+        await loadThreads(true);
+        selectThread("mcp", String(sc.job_id));
+      }
+    } catch (err) {
+      lastError = `Mid-Think failed: ${err instanceof Error ? err.message : String(err)}`;
+      renderErrorBanner();
+    } finally {
+      isSpawningSwarm = false;
+      renderSwarmModal();
+    }
+    return;
+  }
   if (swarmLaunchMode === "orchestrate") {
     const obj = swarmObjectiveText.trim() || composerText.trim();
     if (!obj) {
@@ -4471,9 +4516,10 @@ function renderSwarmModal(): void {
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:6px">
           <button type="button" class="view-pill ${swarmLaunchMode === "orchestrate" ? "is-active" : ""}" data-swarm-launch-mode="orchestrate">🧠 Orchestrator + Subagents</button>
+          <button type="button" class="view-pill ${swarmLaunchMode === "midthink" ? "is-active" : ""}" data-swarm-launch-mode="midthink">⚡ Mid-Think Fork</button>
           <button type="button" class="view-pill ${swarmLaunchMode === "fanout" ? "is-active" : ""}" data-swarm-launch-mode="fanout">⚡ Parallel Flat Workers (2..32)</button>
         </div>
-        ${swarmLaunchMode === "orchestrate" ? orchBodyHtml : fanoutBodyHtml}
+        ${swarmLaunchMode === "fanout" ? fanoutBodyHtml : orchBodyHtml}
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
           <div style="display:flex;gap:12px;font-size:11.5px;color:var(--fg-secondary)">
             <label><input id="sw-verify" type="checkbox" ${swarmVerify ? "checked" : ""} /> Two-stage cross-card verifier</label>
@@ -4486,7 +4532,7 @@ function renderSwarmModal(): void {
           <div style="display:flex;gap:8px">
             <button type="button" class="btn" id="btn-cancel-swarm-modal">Cancel</button>
             <button type="button" class="btn btn-primary" id="btn-launch-swarm" ${isSpawningSwarm ? "disabled" : ""}>
-              ${isSpawningSwarm ? "Launching…" : swarmLaunchMode === "orchestrate" ? "🧠 Launch Orchestrator + Subagents" : "⚡ Launch Parallel Swarm"}
+              ${isSpawningSwarm ? "Launching…" : swarmLaunchMode === "midthink" ? "⚡ Launch Mid-Think Fork" : swarmLaunchMode === "orchestrate" ? "🧠 Launch Orchestrator + Subagents" : "⚡ Launch Parallel Swarm"}
             </button>
           </div>
         </div>
@@ -4569,6 +4615,7 @@ function renderAll(): void {
                   <select id="sel-exec-mode" class="sel-input" title="Execution mode">
                     <option value="auto">auto (by role)</option>
                     <option value="orchestrate">orchestrate (Orch + Subs)</option>
+                    <option value="midthink">midthink (Mid-Think Fork)</option>
                     <option value="single">single (1 agent)</option>
                   </select>
                 </label>
@@ -4910,7 +4957,7 @@ function bindGlobalEvents(): void {
 
     const launchModeBtn = target.closest("[data-swarm-launch-mode]") as HTMLElement | null;
     if (launchModeBtn) {
-      const lm = launchModeBtn.getAttribute("data-swarm-launch-mode") as "orchestrate" | "fanout" | null;
+      const lm = launchModeBtn.getAttribute("data-swarm-launch-mode") as "orchestrate" | "midthink" | "fanout" | null;
       if (lm) {
         swarmLaunchMode = lm;
         renderSwarmModal();
@@ -5100,7 +5147,7 @@ function bindGlobalEvents(): void {
       renderComposerControls();
       if (swarmModalOpen) renderSwarmModal();
     } else if (t.id === "sel-exec-mode") {
-      compExecMode = (t as HTMLSelectElement).value as "auto" | "orchestrate" | "single";
+      compExecMode = (t as HTMLSelectElement).value as "auto" | "orchestrate" | "single" | "midthink";
       renderComposerControls();
     } else if (t.id === "sel-model") {
       compModel = (t as HTMLSelectElement).value;

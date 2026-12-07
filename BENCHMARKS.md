@@ -78,3 +78,38 @@ All figures and tables below are derived directly from recorded live runs on a d
 1. **Per-Engine Effort Validation (`mcp-server/engines.py` → `resolve_effort_for_alias`):** Enforces valid effort sets per engine (`qwen4`: `off|low|high|xhigh`, rejecting `medium`; `flash-next`: `off|low|medium|xhigh`, rejecting `high`) and role-appropriate defaults (`explorer`/`researcher` → `low`; `implementer`/`verifier`/`auditor`/`orchestrator` → `high` on Qwen4, `medium` on Flash-Next; never defaulting to `xhigh`).
 2. **Uncapped Output Ceilings (`65K–131K`) to Prevent Thinking Truncation:** `pi` sessions configure `maxTokens = 131,072` (`qwen4-35b-a3b`) and `65,536` (`qwen38-flash-next`), yielding **`0` truncated turns across all `499` agentic episodes**. Direct OpenAI/Anthropic SSE handoffs (`mcp-server/handoff_backends.py`) default to `max_tokens = 65,536`.
 3. **SGLang `chat_template_kwargs` + Preserve Thinking Across Multi-Turn KV Cache:** `sglang-native.ts` sends `reasoning_effort` strictly inside `chat_template_kwargs` (never relying on top-level OpenAI field passthrough) and locks `preserve_thinking = true` so prior `<think>` blocks never invalidate SGLang radix/Mamba prefix caches.
+
+---
+
+## 5. Cross-Model KV Interoperability, TurboQuant+ Compression & Multi-Tier 40GbE M.2 RAID0 (`kvbridge.py`)
+
+![Cross-Model KV Interoperability, TurboQuant+ & 40GbE NVMe Tier](docs/figures/kv_interop_and_40g_tier_dark.png)
+
+### Empirical Cross-Model KV Translation (`Qwen4-35B-A3B` → `Qwen3.8-Flash-Next`, 12 Full-Attention Layers)
+Both checkpoints share `qwen4_exp_text`, `248,077/248,077 (100.00%)` identical base token IDs, and `[2, 256]` full-attention K/V shapes, but differ in depth (`40` vs `48`), hidden width (`2048` vs `2560`), and linear GDN/Mamba state (`30` layers / `32` V-heads vs `36` layers / `48` V-heads). Held-out evaluation across all 12 Flash-Next full-attention layers:
+
+| Cross-Model KV Translation Method | Held-Out `K cos` | `K R²` | Held-Out `V cos` | `V R²` | `Attn-Weight KL` *(↓)* |
+|---|---:|---:|---:|---:|---:|
+| Direct Raw KV Copy (zero map) | `-0.0047` | — | `-0.0012` | — | `0.07220` |
+| Plato's Key (`1→1` Procrustes + global scale) | `0.5243` | `-0.1438` | `0.4717` | `-0.6009` | `0.03456` |
+| Platonic Rotation (`1→1` Procrustes + Lohe flow) | `0.5241` | `-0.1442` | `0.5085` | `-0.5579` | `0.03406` |
+| Per-Layer Ridge Linear (`1→1`) | `0.5847` | `-0.0966` | `0.5718` | `-0.3456` | `0.03522` |
+| **Stacked `10→12` Cross-Depth Translator** | **`0.6332`** | **`+0.2281`** | **`0.6310`** | **`+0.0179`** | **`0.02469`** |
+
+### Same-Model KV Compression Pareto (Actual Flash-Next 12 Full-Attention Layers)
+
+| Compression Scheme | Eff Bits/ch | vs BF16 | vs Live FP8 | Qwen4 KiB/tok | FN KiB/tok | `K cos` | `V cos` | `Attn-Weight KL` *(↓)* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Live `FP8 E4M3` baseline | `8.00` | `2.00×` | `1.00×` | `10.00` | `12.00` | `0.99965` | `0.97863` | **`0.000038`** |
+| **`TurboQuant+ K8V4` (FP8 K + Hadamard 4b V)** | **`6.25`** | **`2.56×`** | **`1.28×`** | **`7.81`** | **`9.38`** | **`0.99965`** | **`0.99534`** | **`0.000038`** |
+| **`TurboQuant+ 4-bit` (Hadamard K4V4)** | **`4.50`** | **`3.56×`** | **`1.78×`** | **`5.62`** | **`6.75`** | **`0.99536`** | **`0.99534`** | **`0.000262`** |
+| `AURA Hybrid` (25% FP8 + 75% TQ4) | `5.38` | `2.97×` | `1.49×` | `6.72` | `8.07` | `0.99643` | `0.99155` | `0.000257` |
+| `TurboQuant+ 3-bit + 1-bit QJL` | `4.00` | `4.00×` | `2.00×` | `5.00` | `6.00` | `0.99310` | `0.99301` | `0.000394` |
+| `SealKV Centered 3-bit` | `3.50` | `4.57×` | `2.29×` | `4.38` | `5.25` | `0.98360` | `0.98255` | `0.001047` |
+| `SealKV Centered 2-bit` | `2.50` | `6.40×` | `3.20×` | `3.12` | `3.75` | `0.92088` | `0.91545` | `0.006151` |
+
+### Multi-Tier NVMe + 40GbE M.2 RAID0 Throughput (`mcp-server/kvbridge.py`) & Live Dual-Card Handoff
+- **Striped Local U.2 NVMe + Remote M.2 RAID0 over 40GbE (`os.sendfile` multi-process `KVBridge40G`):** **`4.215 GB/s`** write, **`2.626 GB/s`** cold NVMe read (`2.949 GB/s` warm) = **`275,329` Qwen4 tok/s** (`100K` context in **`363.2 ms`** vs `5,419 ms` cold prefill = **`14.9×`**) and **`229,441` Flash-Next tok/s** (`100K` context in **`435.8 ms`** vs `15,131 ms` cold prefill = **`34.7×`**).
+- **Live Dual-Card Shared-Prefix Handoff (`62,094` identical tokens):** Qwen4 `3,365 ms → 247.2 ms` (**`13.61×`**, `99.98%` KV hit), Flash-Next `9,396 ms → 455.2 ms` (**`20.64×`**, `99.98%` KV hit).
+- **Production Mid-Think Fork (`mcp-server/midthink_engine.py`, `local_swarm_midthink` / `local-subagent-ctl midthink`):** Streams primary reasoning over SSE and executes concurrent `<fork type="python|verify|subagent">` on the sibling card while the primary keeps thinking (`44,368` exact Burnside verification in `18.15s`, `2` concurrent forks, `0.444s` live compute overlap).
+

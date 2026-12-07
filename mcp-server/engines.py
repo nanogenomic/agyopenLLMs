@@ -89,7 +89,7 @@ ENGINE_SPECS: List[Dict[str, Any]] = [
         "node": "Delta",
         "gpu": "GPU2 RTX PRO 4000",
         "engine_hint": "sglang",
-        "optional": False,
+        "optional": True,
     },
     {
         "id": "delta-8118",
@@ -112,7 +112,7 @@ ENGINE_SPECS: List[Dict[str, Any]] = [
         "node": "Delta",
         "gpu": "Delta Router :8000 -> :8118",
         "engine_hint": "router-vl",
-        "optional": False,
+        "optional": True,
     },
     {
         "id": "alpha-8020",

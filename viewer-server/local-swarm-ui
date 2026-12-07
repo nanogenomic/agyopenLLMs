@@ -10169,6 +10169,21 @@ def _handle_standalone_mcp_tool(name: str, args: dict[str, Any], engine: Any) ->
             cmd.extend(["--parent-lane", str(a["parent_lane"])])
         if a.get("verify"):
             cmd.append("--verify")
+    elif nm == "local_swarm_midthink":
+        cmd.extend([
+            "midthink",
+            "--task", str(a.get("task") or a.get("objective") or ""),
+            "--model", str(a.get("model") or "flash-next"),
+            "--effort", str(a.get("effort") or "low"),
+            "--cross-model", str(a.get("cross_model") or "auto"),
+            "--max-rounds", str(int(a.get("max_rounds") or 5)),
+            "--cwd", str(a.get("cwd") or str(Path.home())),
+            "--timeout", str(int(a.get("timeout_s") or 600)),
+        ])
+        if a.get("allow_python") is False:
+            cmd.append("--no-python")
+        if a.get("parent_lane"):
+            cmd.extend(["--parent-lane", str(a["parent_lane"])])
     elif nm == "local_subagent_fanout":
         cmd.extend(["fanout", "--tasks-json", json.dumps(a.get("tasks") or []), "--concurrency", str(int(a.get("concurrency") or 0)), "--model", str(a.get("default_model") or "auto"), "--effort", str(a.get("default_effort") or "auto"), "--backend", str(a.get("default_backend") or "auto"), "--timeout", str(int(a.get("timeout_s") or 600))])
         if a.get("topology"):

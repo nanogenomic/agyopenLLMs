@@ -61,6 +61,7 @@ from mcp.server.mcpserver import MCPServer
 
 from engines import _VISION_OR_LONG_CTX_RE, format_models_text, probe_all_engines, resolve_effort_for_alias, resolve_target_model
 from fleet_scheduler import compute_fleet_concurrency_budget
+from midthink_engine import run_midthink_session
 from orchestrator_engine import (
     DEFAULT_MAX_CHILDREN,
     DEFAULT_MAX_DEPTH,
@@ -1194,6 +1195,46 @@ def _execute_single_backend_turn(
         status = "cancelled"
         exit_code = -15
         err_msg = "cancelled before start"
+    elif mode == "midthink":
+        try:
+            snap_m = _cached_probe(timeout=0.35) or {}
+            engs_m = [e for e in (snap_m.get("engines") or []) if e.get("up")]
+            p_alias = str(routing.get("resolved_alias") or "flash-next")
+            req_cross = str(spec.get("cross_model") or "auto").strip().lower()
+            cross_e = None
+            if req_cross and req_cross != "auto":
+                cross_e = next((e for e in engs_m if str(e.get("alias") or "").lower() == req_cross), None)
+            if cross_e is None:
+                want_other = "qwen4" if p_alias == "flash-next" else "flash-next"
+                cross_e = next((e for e in engs_m if str(e.get("alias") or "").lower() == want_other), None)
+            if cross_e is None and engs_m:
+                cross_e = next((e for e in engs_m if str(e.get("alias") or "").lower() != p_alias), engs_m[0])
+            mt_res = run_midthink_session(
+                task=prompt_text,
+                primary_base_url=str(routing.get("base_url") or ""),
+                primary_model_id=str(routing.get("model_id") or ""),
+                primary_alias=p_alias,
+                effort=effort,
+                cross_base_url=str((cross_e or {}).get("base_url") or routing.get("base_url") or ""),
+                cross_model_id=str((cross_e or {}).get("model") or (cross_e or {}).get("default_model") or routing.get("model_id") or ""),
+                cross_alias=str((cross_e or {}).get("alias") or p_alias),
+                max_rounds=int(spec.get("max_rounds") or 5),
+                allow_python=bool(spec.get("allow_python", True)),
+                log_path=log_path,
+                timeout_s=float(turn_timeout_s),
+            )
+            status = "done" if mt_res.get("ok") else ("cancelled" if mt_res.get("stop_reason") == "cancelled" else "error")
+            exit_code = 0 if mt_res.get("ok") else 1
+            answer = str(mt_res.get("answer") or "")
+            turns = int(mt_res.get("rounds") or 1)
+            tool_calls = list(mt_res.get("tool_calls") or [])
+            usage = dict(mt_res.get("usage") or {})
+            stop_reason = str(mt_res.get("stop_reason") or "stop")
+            err_msg = mt_res.get("error")
+        except Exception as exc:
+            status = "error"
+            exit_code = 1
+            err_msg = f"midthink error: {type(exc).__name__}: {exc}"
     elif backend == "pi":
         if not PI_LOCAL_BIN.is_file() or not os.access(PI_LOCAL_BIN, os.X_OK):
             err_msg = f"pi-local executable not found at {PI_LOCAL_BIN}"
@@ -2104,6 +2145,9 @@ def _spawn_job_record_and_spec(
     subagent_model: str = "auto",
     subagent_effort: str = "auto",
     subagent_backend: str = "auto",
+    cross_model: str = "auto",
+    max_rounds: int = 5,
+    allow_python: bool = True,
 ) -> Dict[str, Any]:
     _ensure_state_dirs()
     job_id = f"sub-{uuid.uuid4().hex[:10]}"
@@ -2315,6 +2359,9 @@ def _spawn_job_record_and_spec(
         "subagent_model": eff_sub_model,
         "subagent_effort": eff_sub_effort,
         "subagent_backend": eff_sub_backend,
+        "cross_model": str(cross_model or "auto"),
+        "max_rounds": max(1, min(int(max_rounds or 5), 12)),
+        "allow_python": bool(allow_python),
         "gestalt_included": gestalt_included,
         "custom_api": custom_api,
         "read_only": eff_ro,
@@ -2359,6 +2406,9 @@ def _spawn_job_record_and_spec(
         "subagent_model": eff_sub_model,
         "subagent_effort": eff_sub_effort,
         "subagent_backend": eff_sub_backend,
+        "cross_model": str(cross_model or "auto"),
+        "max_rounds": max(1, min(int(max_rounds or 5), 12)),
+        "allow_python": bool(allow_python),
         "gestalt_included": gestalt_included,
         "custom_api": custom_api,
         "model": resolved["resolved_alias"],
@@ -2821,6 +2871,9 @@ async def local_subagent_spawn(
     subagent_model: str = "auto",
     subagent_effort: str = "auto",
     subagent_backend: str = "auto",
+    cross_model: str = "auto",
+    max_rounds: int = 5,
+    allow_python: bool = True,
 ) -> types.CallToolResult:
     t0 = time.perf_counter()
     err, task_s, role_norm, backend_norm, work_dir, t_clamped = _validate_spawn_args(
@@ -2873,6 +2926,9 @@ async def local_subagent_spawn(
             subagent_model=subagent_model,
             subagent_effort=subagent_effort,
             subagent_backend=subagent_backend,
+            cross_model=cross_model,
+            max_rounds=max_rounds,
+            allow_python=allow_python,
         )
     except ValueError as vexc:
         return types.CallToolResult(
@@ -3706,6 +3762,59 @@ async def local_swarm_orchestrate(
     txt = f"{tree_md}\n\n{final_ans[:8000]}"
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=txt)],
+        structured_content=wait_res,
+    )
+
+
+@mcp.tool(
+    name="local_swarm_midthink",
+    title="Launch Mid-Think Streaming Fork & Cross-Card Verifier",
+    description=(
+        "Launch a Mid-Think Fork session (`mode='midthink'`, $0 cloud quota) that streams primary reasoning "
+        "over SSE and concurrently executes `<fork type='python|verify|subagent'>` calls on the OTHER healthy "
+        "local GPU card while the primary model keeps thinking, preserving 99%+ SGLang KV prefix cache across `<join/>` rounds."
+    ),
+    meta=APP_CALLABLE_META,
+)
+async def local_swarm_midthink(
+    task: str,
+    model: str = "flash-next",
+    effort: str = "low",
+    cross_model: str = "auto",
+    max_rounds: int = 5,
+    allow_python: bool = True,
+    cwd: Optional[str] = None,
+    parent_lane: Optional[str] = None,
+    wait: bool = False,
+    timeout_s: int = 600,
+) -> types.CallToolResult:
+    spawn_res = await local_subagent_spawn(
+        task=task,
+        role="orchestrator",
+        mode="midthink",
+        model=model,
+        effort=effort,
+        backend="pi",
+        cwd=cwd,
+        read_only=False,
+        verify=False,
+        timeout_s=timeout_s,
+        parent_lane=parent_lane,
+        cross_model=cross_model,
+        max_rounds=max_rounds,
+        allow_python=allow_python,
+    )
+    if spawn_res.is_error or not wait:
+        return spawn_res
+    jid = str((spawn_res.structured_content or {}).get("job_id") or "")
+    wait_res = await _wait_for_jobs_impl(
+        job_ids=[jid],
+        timeout_s=max(30, min(int(timeout_s), 3600)),
+        poll_interval_s=1.0,
+    )
+    final_ans = ((wait_res.get("results") or [{}])[0]).get("answer") or ""
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=f"Mid-Think Fork `{jid}` finished.\n\n{final_ans[:8000]}")],
         structured_content=wait_res,
     )
 

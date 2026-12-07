@@ -436,6 +436,22 @@ async def _dispatch(args: argparse.Namespace) -> int:
         )
         return _print_result(res, args.json)
 
+    if args.cmd == "midthink":
+        parent_lane = _detect_parent_lane(args)
+        res = await srv.local_swarm_midthink(
+            task=args.task,
+            model=args.model,
+            effort=args.effort,
+            cross_model=args.cross_model,
+            max_rounds=args.max_rounds,
+            allow_python=not args.no_python,
+            cwd=args.cwd or str(Path.cwd()),
+            parent_lane=parent_lane,
+            wait=args.wait,
+            timeout_s=args.timeout,
+        )
+        return _print_result(res, args.json)
+
     if args.cmd == "fanout":
         raw = Path(args.tasks_json).read_text(encoding="utf-8") if Path(args.tasks_json).is_file() else args.tasks_json
         tasks = json.loads(raw)
@@ -549,7 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
     topo_choices = ["", "qwen4_primary", "cooperative_dual", "multi_card_spread", "hybrid_external"]
     topo_help = "Topology: qwen4_primary | cooperative_dual | multi_card_spread (proportional N-card spread) | hybrid_external"
     role_help = "Role preset: explorer, verifier, auditor, implementer, researcher, coordinator, orchestrator, general, reviewer"
-    mode_choices = ["auto", "single", "orchestrate"]
+    mode_choices = ["auto", "single", "orchestrate", "midthink"]
 
     ps = sub.add_parser("spawn", help="Spawn a non-blocking async local subagent (<200ms)")
     ps.add_argument("--task", required=True)
@@ -601,6 +617,19 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument("--parent-conv-id", default=None)
     po.add_argument("--no-gestalt", dest="include_gestalt", action="store_false", default=True)
     po.add_argument("--timeout", type=int, default=900)
+
+    pmt = sub.add_parser("midthink", help="Launch Mid-Think Streaming Fork + Cross-Card Verifier session")
+    pmt.add_argument("--task", "--objective", dest="task", required=True)
+    pmt.add_argument("--model", default="flash-next")
+    pmt.add_argument("--effort", default="low")
+    pmt.add_argument("--cross-model", default="auto")
+    pmt.add_argument("--max-rounds", type=int, default=5)
+    pmt.add_argument("--no-python", action="store_true", default=False)
+    pmt.add_argument("--cwd", default="")
+    pmt.add_argument("--parent-lane", default=None)
+    pmt.add_argument("--parent-conv-id", default=None)
+    pmt.add_argument("--wait", action="store_true", default=False)
+    pmt.add_argument("--timeout", type=int, default=600)
 
     pf = sub.add_parser("fanout", help="Spawn async multi-card batch (up to 64 tasks, concurrency=0 auto-scales across all cards)")
     pf.add_argument("--tasks-json", required=True, help="JSON string or path to JSON array")

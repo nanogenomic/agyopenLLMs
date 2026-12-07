@@ -524,3 +524,95 @@ def test_live_stream_large_tail_message_end_and_terminal_status_fallback(tmp_pat
 
     dash = (REPO_ROOT / "mcp-app-ui" / "dist" / "dashboard.html").read_text(encoding="utf-8")
     assert "Gestalt Context" in dash and "steps-preview" in dash
+
+
+def test_midthink_parser_session_kvbridge_and_role_badges(tmp_path: Path):
+    import engines
+    import kvbridge
+    import midthink_engine as mt
+    import orchestrator_engine as oe
+
+    # 1. Orchestrator mode includes midthink & optional Delta helpers marked optional=True
+    assert "midthink" in oe.VALID_MODES
+    assert oe.resolve_execution_mode("orchestrator", "midthink") == ("midthink", 0, 2)
+    eng_list = getattr(engines, "ENGINE_SPECS", None) or getattr(engines, "ENGINES", None) or getattr(engines, "BUILTIN_ENGINES", None) or []
+    eng_by_alias = {e["alias"]: e for e in eng_list}
+    assert eng_by_alias["lfm3"]["optional"] is True
+    assert eng_by_alias["lfm3-vl"]["optional"] is True
+
+    # 2. Chunk-boundary-safe MidThinkForkParser
+    parser = mt.MidThinkForkParser()
+    stream = 'Thinking... <fork type="python">print(6*7)</fork> and <fork_verify>check 42</fork_verify> <join/>'
+    found = []
+    for i in range(0, len(stream), 3):
+        found.extend(parser.feed("thinking", stream[i : i + 3]))
+    assert len(found) == 2
+    assert found[0].fork_type == "python" and "6*7" in found[0].body
+    assert found[1].fork_type == "verify" and "check 42" in found[1].body
+
+    # 3. Mocked multi-round run_midthink_session with real Python sandbox + mocked cross-card verifier
+    call_idx = {"n": 0}
+
+    def fake_stream(base_url, payload, timeout_s):
+        if "independent cross-card verifier" in (payload["messages"][0]["content"]):
+            yield {"choices": [{"delta": {"content": "VERIFY_PASS: 42 is exact."}}], "usage": {"prompt_tokens": 20, "completion_tokens": 8}}
+            return
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            txt = 'Let me run <fork type="python">print(6*7)</fork> and <fork type="verify">is 6*7==42?</fork> while planning <join/>'
+            for k in range(0, len(txt), 11):
+                yield {"choices": [{"delta": {"reasoning_content": txt[k : k + 11]}}]}
+            yield {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 200, "completion_tokens": 35}}
+        else:
+            yield {"choices": [{"delta": {"content": "Final verified answer: 42."}}]}
+            yield {
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 280, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 270}},
+            }
+
+    res = mt.run_midthink_session(
+        task="Compute 6*7",
+        primary_base_url="http://127.0.0.1:8012/v1",
+        primary_model_id="qwen38-flash-next",
+        primary_alias="flash-next",
+        effort="low",
+        cross_base_url="http://127.0.0.1:8014/v1",
+        cross_model_id="qwen4-35b-a3b",
+        cross_alias="qwen4",
+        log_path=tmp_path / "mt.log",
+        stream_fn=fake_stream,
+    )
+    assert res["ok"] is True
+    assert res["rounds"] == 2
+    assert res["forks_launched"] == 2
+    assert "42" in res["answer"]
+    assert res["continuation_kv_cache_hit_pct"] > 90.0
+
+    # 4. KVBridge SharedPrefixHasher + LocalNVMeTier + Loopback 40G Server/Client
+    hasher = kvbridge.SharedPrefixHasher(page_size=64)
+    toks = list(range(10, 10 + 192))
+    keys = hasher.block_keys(toks)
+    assert len(keys) == 3 and keys == hasher.block_keys(toks)
+
+    srv_dir = tmp_path / "kvb_srv"
+    loc_dir = tmp_path / "kvb_loc"
+    srv = kvbridge.KVBridge40GServer("127.0.0.1", 0, srv_dir, workers=1)
+    # Test LocalNVMeTier + StripedKVTierStore directly on local tier
+    st = kvbridge.StripedKVTierStore(local_tier=kvbridge.LocalNVMeTier(loc_dir), max_workers=4)
+    blobs = [b"A" * 1024, b"B" * 1024, b"C" * 1024]
+    assert all(st.batch_set_v1(keys, blobs))
+    assert all(st.batch_exists(keys))
+    got = st.batch_get_v1(keys, cold=True)
+    assert got == blobs
+    assert all(st.batch_delete(keys))
+    st.close()
+
+    # 5. CLI midthink --help + Role badges in built dashboard.html
+    ctl = REPO_ROOT / "mcp-server" / "bin" / "local-subagent-ctl"
+    hp = subprocess.run([sys.executable, str(ctl), "midthink", "--help"], capture_output=True, text=True, check=False)
+    assert hp.returncode == 0 and "--cross-model" in hp.stdout
+
+    dash = (REPO_ROOT / "mcp-app-ui" / "dist" / "dashboard.html").read_text(encoding="utf-8")
+    assert "2M FLAGSHIP" in dash and "32-SLOT WORKHORSE" in dash and "FAST-1.7B" in dash
+    assert "Mid-Think Fork" in dash and "TIER 1" not in dash
+

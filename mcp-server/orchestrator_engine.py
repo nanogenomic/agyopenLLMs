@@ -14,7 +14,7 @@ from collections import deque
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 ORCHESTRATOR_ROLES = frozenset({"orchestrator", "coordinator"})
-VALID_MODES = frozenset({"auto", "single", "orchestrate"})
+VALID_MODES = frozenset({"auto", "single", "orchestrate", "midthink"})
 HARD_MAX_DEPTH = 3
 DEFAULT_MAX_DEPTH = 2
 DEFAULT_MAX_CHILDREN = 16
@@ -49,6 +49,9 @@ def resolve_execution_mode(
 
     if mode_l == "single":
         return "single", d, md
+
+    if mode_l == "midthink":
+        return ("midthink", d, md)
 
     if mode_l == "orchestrate":
         # Read-only roles cannot orchestrate writable trees unless explicitly writable;
