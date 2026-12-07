@@ -88,6 +88,7 @@ interface AgySubagentSummary {
   id: string;
   role: string;
   type_name?: string;
+  model?: string;
   state: string;
   active: boolean;
   title: string;
@@ -98,6 +99,7 @@ interface AgySubagentSummary {
 interface SwarmBoardPost {
   seq: number;
   agent: string;
+  model?: string;
   text: string;
   kind?: string;
   request_id?: string;
@@ -117,6 +119,18 @@ interface LiveStreamState {
   active_tool: string;
   tokens_est: number;
   live_tok_s?: number | null;
+  model?: string;
+  agent_label?: string;
+}
+
+interface ActiveWorkerStream extends LiveStreamState {
+  id: string;
+  source?: string;
+  title?: string;
+  role?: string;
+  backend?: string;
+  effort?: string;
+  status?: string;
 }
 
 interface LocalWorkerSummary {
@@ -134,6 +148,7 @@ interface LocalWorkerSummary {
   mtime: number;
   updated_utc?: string;
   latest_output?: string;
+  live_stream?: LiveStreamState | null;
 }
 
 interface ThreadSummary {
@@ -200,6 +215,8 @@ interface ThreadMessage {
   system_kind?: string;
   sender_label?: string;
   sender_id?: string;
+  sender_model?: string;
+  sender_kind?: string;
   text: string;
   chars?: number;
   is_tool_batch?: boolean;
@@ -237,6 +254,7 @@ interface ThreadDetail {
   thread?: ThreadSummary | null;
   messages: ThreadMessage[];
   live_stream?: LiveStreamState;
+  active_worker_streams?: ActiveWorkerStream[];
   tok_s?: number | null;
   swarm_board?: SwarmBoardPost[];
   swarm_board_total?: number;
@@ -424,12 +442,29 @@ function tierBadge(tier: string): string {
 function shortModelName(m?: string): string {
   if (!m) return "auto";
   const low = m.toLowerCase();
-  if (low.includes("qwen4")) return "qwen4";
-  if (low.includes("flash-next") || low.includes("qwen38")) return "flash-next";
-  if (low.includes("lfm3-vl")) return "lfm3-vl";
-  if (low.includes("lfm3")) return "lfm3";
-  if (low === "agy-app") return "agy-app";
-  return m.length > 26 ? m.slice(0, 25) + "…" : m;
+  if (low.includes("qwen4")) return "Qwen4-35B";
+  if (low.includes("flash-next") || low.includes("qwen38")) return "Flash-Next";
+  if (low.includes("lfm3-vl")) return "LFM3-VL";
+  if (low.includes("lfm3")) return "LFM3";
+  if (low.includes("gemini-4-neon")) {
+    const eff = low.includes("xhigh") ? " (XHigh)" : low.includes("high") ? " (High)" : low.includes("medium") ? " (Med)" : low.includes("low") ? " (Low)" : "";
+    return `Gemini 4 Neon${eff}`;
+  }
+  if (low.includes("gemini-4-hydrogen")) {
+    const eff = low.includes("xhigh") ? " (XHigh)" : low.includes("high") ? " (High)" : low.includes("medium") ? " (Med)" : low.includes("low") ? " (Low)" : "";
+    return `Gemini 4 Hydrogen${eff}`;
+  }
+  if (low.includes("gemini-4-argon")) return "Gemini 4 Argon";
+  if (low.includes("gemini-4-carbon")) return "Gemini 4 Carbon";
+  if (low.includes("claude-opus-5-5")) {
+    const eff = low.includes("high") ? " (High)" : low.includes("medium") ? " (Med)" : low.includes("low") ? " (Low)" : "";
+    return `Claude Opus 5.5${eff}`;
+  }
+  if (low.includes("claude-sonnet-5-5")) return "Claude Sonnet 5.5";
+  if (low.includes("gpt-6.2-astra") || low.includes("gpt-6-2-astra")) return "GPT-6.2 Astra";
+  if (low.includes("gpt-6.2-sol")) return "GPT-6.2 Sol";
+  if (low === "agy-app") return "AGY App";
+  return m.length > 28 ? m.slice(0, 27) + "…" : m;
 }
 
 // ---------------------------------------------------------------------------
@@ -658,11 +693,11 @@ let compModel = "auto";
 let compEffort = "auto";
 let compBackend = "pi";
 let compRole = "coordinator";
-let compCwd = ".";
+let compCwd = "~";
 let caBaseUrl = "http://127.0.0.1:8014/v1";
 let caModel = "qwen4-35b-a3b";
 let caProtocol: "openai" | "anthropic" = "openai";
-let caAuthMode: "local_lan_no_auth" | "api_key_env" | "secret_cmd_name" = "local_lan_no_auth";
+let caAuthMode: "local_lan_no_auth" | "api_key_env" | "orchee_secret_name" = "local_lan_no_auth";
 let caAuthRef = "";
 let isSending = false;
 
@@ -684,7 +719,7 @@ let swarmEffort = "auto";
 let swarmBackend = "pi";
 let swarmRole = "reviewer";
 let swarmConcurrency = 4;
-let swarmCwd = ".";
+let swarmCwd = "~";
 let swarmVerify = false;
 let swarmAttachCurrentParent = true;
 let isSpawningSwarm = false;
@@ -1065,8 +1100,8 @@ function buildCustomApiSpec(): Record<string, unknown> | undefined {
   const ref = caAuthRef.trim();
   if (caAuthMode === "api_key_env" && ref) {
     spec.api_key_env = ref;
-  } else if (caAuthMode === "secret_cmd_name" && ref) {
-    spec.secret_cmd_name = ref;
+  } else if (caAuthMode === "orchee_secret_name" && ref) {
+    spec.orchee_secret_name = ref;
   }
   return spec;
 }
@@ -1273,7 +1308,7 @@ async function handleSendComposer(): Promise<void> {
         backend: compBackend,
         topology: topologyForBackend(),
         include_gestalt: true,
-        cwd: compCwd.trim() || ".",
+        cwd: compCwd.trim() || "~",
         timeout_s: 600,
       };
       if (compBackend === "custom-api") {
@@ -1356,7 +1391,7 @@ async function handleLegacySend(promptText: string): Promise<void> {
     const res = await callToolBounded("local_agent_run", {
       task: promptText,
       model: compModel,
-      cwd: compCwd.trim() || ".",
+      cwd: compCwd.trim() || "~",
       backend: compBackend === "agy-sdk" ? "agy-sdk" : "pi",
       timeout_s: 240,
     });
@@ -1417,7 +1452,7 @@ async function handleSpawnSwarmSubmit(): Promise<void> {
   try {
     if (legacyMode) {
       const res = await callToolBounded("local_agent_fanout", {
-        tasks: lines.map((t, i) => ({ id: `w${i + 1}`, task: t, cwd: swarmCwd || "." })),
+        tasks: lines.map((t, i) => ({ id: `w${i + 1}`, task: t, cwd: swarmCwd || "~" })),
         model: swarmModel,
         max_parallel: Math.min(6, Math.max(1, swarmConcurrency)),
         timeout_s: 300,
@@ -1458,7 +1493,7 @@ async function handleSpawnSwarmSubmit(): Promise<void> {
         model: swarmBackend === "custom-api" ? caModel.trim() || "custom-model" : swarmModel,
         effort: swarmEffort,
         backend: swarmBackend,
-        cwd: swarmCwd.trim() || ".",
+        cwd: swarmCwd.trim() || "~",
       })),
       concurrency: Math.max(1, Math.min(24, Number(swarmConcurrency) || 4)),
       default_model: swarmBackend === "custom-api" ? caModel.trim() || "custom-model" : swarmModel,
@@ -1551,9 +1586,13 @@ function schedulePolling(): void {
 async function runFastStreamTick(): Promise<void> {
   if (fastPollBusy || pollBusy || inFlightCount >= 1) return;
   if (activeView !== "workspace" || rightSelection !== "thread" || legacyMode) return;
-  if (!selectedSource || !selectedThreadId || selectedSource === "agy") return;
+  if (!selectedSource || !selectedThreadId) return;
   const th = selectedDetail?.thread || threadsList.find((t) => t.id === selectedThreadId);
-  if (!isRunningStatus(th?.status)) return;
+  const hasActiveWorkerStreams =
+    (selectedDetail?.active_worker_streams || []).length > 0 ||
+    (selectedDetail?.local_workers || []).some((w) => isRunningStatus(w.status));
+  const hasStreamingSelf = Boolean(selectedDetail?.live_stream?.is_streaming);
+  if (!isRunningStatus(th?.status) && !hasActiveWorkerStreams && !hasStreamingSelf) return;
   fastPollBusy = true;
   try {
     await loadThreadDetail(selectedSource, selectedThreadId, true);
@@ -1799,6 +1838,7 @@ function renderSidebarList(): void {
               </div>
               <div class="tc-line2">
                 <span class="chip">agy-sub</span>
+                ${sub.model ? `<span class="chip chip-model">${esc(shortModelName(sub.model))}</span>` : ""}
                 <span class="chip">${sub.active ? "active" : "killed"}</span>
               </div>
             </button>`);
@@ -1937,7 +1977,7 @@ function renderRightHeader(): void {
               <span class="dot"></span>${esc(sum?.up_required ?? "-")}/${esc(sum?.total_required ?? "-")} Core UP
             </span>
           </div>
-          <div class="ws-subrow">Zeta GPU1/GPU2 + Delta LFM3/VL · $0 Cloud Quota</div>
+          <div class="ws-subrow">local GPU1/GPU2 + Delta LFM3/VL · $0 Cloud Quota</div>
         </div>
       </div>
       <div class="ws-head-right">
@@ -2059,10 +2099,10 @@ function renderSubagentsBar(): void {
   const chips: string[] = [];
   for (const s of agySubs.slice(0, 8)) {
     chips.push(`
-      <button type="button" class="subagent-chip" data-jump-src="agy" data-jump-id="${esc(s.id)}" title="${esc(s.role)}">
+      <button type="button" class="subagent-chip" data-jump-src="agy" data-jump-id="${esc(s.id)}" title="${esc(s.role)}${s.model ? ` (${s.model})` : ""}">
         <span class="dot dot-running"></span>
         <strong>${esc(s.role)}</strong>
-        <span class="chip">agy-sub</span>
+        ${s.model ? `<span class="chip chip-model">${esc(shortModelName(s.model))}</span>` : `<span class="chip">agy-sub</span>`}
       </button>`);
   }
   for (const c of childJobs.slice(0, 14)) {
@@ -2115,26 +2155,32 @@ function classifySystemMessageClient(m: ThreadMessage): {
   system_kind: string;
   title: string;
   sender_label: string;
+  sender_model: string;
+  sender_kind: string;
+  sender_id: string;
 } {
   if (m.system_kind) {
     return {
       system_kind: m.system_kind,
       title: m.title || "System Prompt / Runtime",
       sender_label: m.sender_label || "Runtime",
+      sender_model: m.sender_model || m.model || "",
+      sender_kind: m.sender_kind || "",
+      sender_id: m.sender_id || "",
     };
   }
   const txt = m.text || "";
   const low = txt.toLowerCase();
   if (low.includes("plan mode is off") || low.includes("[plan review") || low.includes("<plan>")) {
-    return { system_kind: "harness_plan", title: "AGY Harness · Plan Handoff", sender_label: "AGY Harness" };
+    return { system_kind: "harness_plan", title: "AGY Harness · Plan Handoff", sender_label: "AGY Harness", sender_model: "", sender_kind: "system", sender_id: "" };
   }
   if (low.includes("task id ") && low.includes("finished")) {
-    return { system_kind: "task_done", title: "Background Task Result", sender_label: "Background Task" };
+    return { system_kind: "task_done", title: "Background Task Result", sender_label: "Background Task", sender_model: "", sender_kind: "task", sender_id: "" };
   }
   if (low.includes("[quota]")) {
-    return { system_kind: "quota", title: "Quota Notice", sender_label: "Quota Monitor" };
+    return { system_kind: "quota", title: "Quota Notice", sender_label: "Quota Monitor", sender_model: "", sender_kind: "system", sender_id: "" };
   }
-  return { system_kind: "system_prompt", title: m.title || "System Prompt / Runtime", sender_label: "Runtime" };
+  return { system_kind: "system_prompt", title: m.title || "System Prompt / Runtime", sender_label: "Runtime", sender_model: "", sender_kind: "system", sender_id: "" };
 }
 
 function renderMessageItem(
@@ -2190,10 +2236,27 @@ function renderMessageItem(
     const clsInfo = classifySystemMessageClient(m);
     if (clsInfo.system_kind === "peer_message") {
       if (mode === "consolidated") return "";
+      const kindBadge =
+        clsInfo.sender_kind === "subagent"
+          ? "SUBAGENT"
+          : clsInfo.sender_kind === "swarm_worker"
+          ? "SWARM WORKER"
+          : "PEER LANE";
+      const sidChip =
+        clsInfo.sender_id && clsInfo.sender_label.toLowerCase() !== clsInfo.sender_id.toLowerCase()
+          ? `<span class="chip mono">${esc(clsInfo.sender_id)}</span>`
+          : "";
+      const modelChip = clsInfo.sender_model
+        ? `<span class="chip chip-model" title="${esc(clsInfo.sender_model)}">${esc(shortModelName(clsInfo.sender_model))}</span>`
+        : "";
       return `
         <div class="turn-card role-peer">
           <div class="turn-head">
-            <span class="turn-role-label">📨 PEER · ${esc(clsInfo.sender_label)}</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="turn-role-label">📨 ${kindBadge} · ${esc(clsInfo.sender_label)}</span>
+              ${sidChip}
+              ${modelChip}
+            </div>
             <span class="turn-ts">${esc((m.ts || "").replace("T", " ").slice(0, 19))}</span>
           </div>
           ${renderMarkdownSafe(m.text)}
@@ -2244,7 +2307,7 @@ function renderMessageItem(
       <div class="turn-head">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <span class="turn-role-label">◆ ${esc(agentName)}</span>
-          ${modelStr ? `<span class="chip chip-model">${esc(modelStr)}</span>` : ""}
+          ${modelStr ? `<span class="chip chip-model" title="${esc(modelStr)}">${esc(shortModelName(modelStr))}</span>` : ""}
           ${typeof m.tok_s === "number" && m.tok_s > 0 ? `<span class="toks-badge">⚡ ${m.tok_s.toFixed(0)} t/s</span>` : ""}
         </div>
         <span class="turn-ts">${esc((m.ts || "").replace("T", " ").slice(0, 19))}</span>
@@ -2275,6 +2338,7 @@ function renderSwarmPostCard(post: SwarmBoardPost, laneId: string, fullWidth = f
       <div class="turn-head">
         <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
           <span class="pill pill-violet">📋 SWARM · @${esc(post.agent)} [#${esc(post.seq)}]</span>
+          ${post.model ? `<span class="chip chip-model" title="${esc(post.model)}">${esc(shortModelName(post.model))}</span>` : ""}
           ${statusBadges.join("")}
           ${mentions}
         </div>
@@ -2286,7 +2350,10 @@ function renderSwarmPostCard(post: SwarmBoardPost, laneId: string, fullWidth = f
 }
 
 function renderLocalWorkerCard(w: LocalWorkerSummary, laneId: string): string {
+  const ls = w.live_stream;
+  const isWRun = isRunningStatus(w.status);
   const outText = (w.latest_output || "").trim();
+  const liveTokS = (ls?.live_tok_s && ls.live_tok_s > 0 ? ls.live_tok_s : w.tok_s) ?? null;
   const actionsHtml = outText
     ? renderCardStreamActions({
         title: w.title || `${w.role || "worker"} (${w.source})`,
@@ -2297,22 +2364,38 @@ function renderLocalWorkerCard(w: LocalWorkerSummary, laneId: string): string {
         target_conv_id: laneId,
       })
     : "";
+  let bodyHtml = "";
+  if (isWRun && ls && (ls.thinking || ls.text || ls.active_tool)) {
+    const thinkPrev = ls.thinking ? ls.thinking.trim().split("\n").slice(-4).join("\n") : "";
+    const thinkBox = thinkPrev
+      ? `<div class="live-think-box"><span><span class="pulse-dot" style="background:var(--violet)"></span> ◌ Live Thinking (${fmtChars(ls.thinking.length)})</span><pre class="live-think-pre">${esc(thinkPrev)}</pre></div>`
+      : "";
+    const toolBox = ls.active_tool
+      ? `<div class="live-tool-pill"><span class="pulse-dot" style="background:var(--amber)"></span>⚙ ${esc(ls.active_tool)}</div>`
+      : "";
+    const streamTxt = ls.text
+      ? `<div>${renderMarkdownSafe(ls.text)}<span class="stream-cursor"></span></div>`
+      : `<div style="color:var(--fg-secondary);font-size:12px"><span class="pulse-dot"></span> ${ls.thinking ? "Reasoning before output…" : "Streaming live tokens…"}<span class="stream-cursor"></span></div>`;
+    bodyHtml = `${thinkBox}${toolBox}${streamTxt}`;
+  } else {
+    bodyHtml = renderMarkdownSafe(outText || (isWRun ? "(worker running — waiting for first tokens…)" : "(no output)"));
+  }
   return `
     <div class="inline-worker-card">
       <div class="turn-head">
         <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-          <span class="pill pill-up">⚙ LOCAL · [${esc(w.source)}]</span>
+          <span class="pill pill-up">${isWRun ? '<span class="pulse-dot"></span>' : ""}⚙ LOCAL · [${esc(w.source)}${w.backend && w.backend !== w.source ? `·${esc(w.backend)}` : ""}]</span>
           <strong style="font-size:12px">${esc(w.title || w.id)}</strong>
           ${threadStatusPill(w.status)}
-          ${w.model ? `<span class="chip chip-model">${esc(shortModelName(w.model))}${w.effort ? ` · ${esc(w.effort)}` : ""}</span>` : ""}
-          ${typeof w.tok_s === "number" && w.tok_s > 0 ? `<span class="toks-badge">⚡ ${w.tok_s.toFixed(0)} t/s</span>` : ""}
+          ${w.model ? `<span class="chip chip-model" title="${esc(w.model)}">${esc(shortModelName(w.model))}${w.effort ? ` · ${esc(w.effort)}` : ""}</span>` : ""}
+          ${typeof liveTokS === "number" && liveTokS > 0 ? `<span class="toks-badge">⚡ ${liveTokS.toFixed(0)} t/s</span>` : ""}
         </div>
         <div style="display:flex;align-items:center;gap:6px">
-          <span class="turn-ts">${esc((w.updated_utc || "").replace("T", " ").slice(0, 19))}</span>
+          <span class="turn-ts">${isWRun ? "LIVE" : esc((w.updated_utc || "").replace("T", " ").slice(0, 19))}</span>
           <button type="button" class="btn btn-sm" data-jump-src="${esc(w.source)}" data-jump-id="${esc(w.id)}">Inspect</button>
         </div>
       </div>
-      ${renderMarkdownSafe(outText || "(worker active — no final output yet)")}
+      ${bodyHtml}
       ${actionsHtml}
     </div>`;
 }
@@ -2383,7 +2466,7 @@ function renderWorkingStepsAccordion(
         }
         if (m.role === "assistant") {
           const tcs = (m.tool_calls || [])
-            .map((tc) => `<div class="mono" style="font-size:11px;color:#fbbf24">⚙ ${esc(tc.name || "tool")}(${esc(tc.args || "")})</div>`)
+            .map((tc) => `<div class="mono" style="font-size:11px;color:#fcd34d">⚙ ${esc(tc.name || "tool")}(${esc(tc.args || "")})</div>`)
             .join("");
           const narr = m.text ? `<div style="color:var(--fg-secondary)">${esc(m.text.slice(0, 400))}</div>` : "";
           return `<div class="step-row">${narr}${tcs}</div>`;
@@ -2435,14 +2518,16 @@ function renderLiveStreamCard(ls?: LiveStreamState, th?: ThreadSummary | null): 
 
   const textBox = ls.text
     ? `<div>${renderMarkdownSafe(ls.text)}<span class="stream-cursor"></span></div>`
-    : `<div style="color:var(--fg-secondary);font-size:12px"><span class="pulse-dot"></span> ${ls.thinking ? "Reasoning before output…" : "Streaming from Zeta/Delta…"}<span class="stream-cursor"></span></div>`;
+    : `<div style="color:var(--fg-secondary);font-size:12px"><span class="pulse-dot"></span> ${ls.thinking ? "Reasoning before output…" : "Streaming from local GPU…"}<span class="stream-cursor"></span></div>`;
 
+  const cardModel = ls.model || th?.model || "";
+  const cardLabel = ls.agent_label || th?.agent_label || th?.title || "";
   return `
     <div class="live-stream-card">
       <div class="turn-head">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-          <span class="pill pill-up"><span class="pulse-dot"></span>◆ Streaming Output…</span>
-          ${th?.model ? `<span class="chip chip-model">${esc(shortModelName(th.model))}</span>` : ""}
+          <span class="pill pill-up"><span class="pulse-dot"></span>◆ Streaming${cardLabel ? ` · ${esc(cardLabel.slice(0, 32))}` : " Output…"}</span>
+          ${cardModel ? `<span class="chip chip-model" title="${esc(cardModel)}">${esc(shortModelName(cardModel))}</span>` : ""}
           ${typeof ls.live_tok_s === "number" && ls.live_tok_s > 0 ? `<span class="toks-badge">⚡ ${ls.live_tok_s.toFixed(1)} t/s</span>` : ""}
           ${ls.tokens_est > 0 ? `<span class="chip">~${ls.tokens_est} tok</span>` : ""}
         </div>
@@ -2452,6 +2537,53 @@ function renderLiveStreamCard(ls?: LiveStreamState, th?: ThreadSummary | null): 
       ${toolBox}
       ${textBox}
     </div>`;
+}
+
+function renderActiveWorkerStreams(streams?: ActiveWorkerStream[]): string {
+  if (!Array.isArray(streams) || streams.length === 0) return "";
+  return streams
+    .slice(0, 4)
+    .map((aws) => {
+      const thinkKey = `live-think:${aws.id}`;
+      const thinkOpen = showAllThinking || expandedCollapseIds.has(thinkKey);
+      const thinkLines = (aws.thinking || "").trim().split("\n");
+      const thinkPreview = thinkOpen ? aws.thinking : thinkLines.slice(-4).join("\n");
+      const thinkBox = aws.thinking
+        ? `<div class="live-think-box">
+             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+               <span><span class="pulse-dot" style="background:var(--violet)"></span> ◌ Live Thinking (${fmtChars(aws.thinking.length)})</span>
+               <button type="button" class="btn btn-sm" data-collapse-key="${esc(thinkKey)}">${thinkOpen ? "Compact 4L" : "Expand"}</button>
+             </div>
+             <pre class="live-think-pre">${esc(thinkPreview)}</pre>
+           </div>`
+        : "";
+      const toolBox = aws.active_tool
+        ? `<div class="live-tool-pill"><span class="pulse-dot" style="background:var(--amber)"></span>⚙ ${esc(aws.active_tool)}</div>`
+        : "";
+      const textBox = aws.text
+        ? `<div>${renderMarkdownSafe(aws.text)}<span class="stream-cursor"></span></div>`
+        : `<div style="color:var(--fg-secondary);font-size:12px"><span class="pulse-dot"></span> ${aws.thinking ? "Reasoning before output…" : "Streaming live from local worker…"}<span class="stream-cursor"></span></div>`;
+      return `
+        <div class="live-stream-card">
+          <div class="turn-head">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="pill pill-up"><span class="pulse-dot"></span>⚡ LIVE WORKER · ${esc(aws.role || "worker")}</span>
+              <span class="chip mono">${esc(aws.id)}</span>
+              ${aws.model ? `<span class="chip chip-model" title="${esc(aws.model)}">${esc(shortModelName(aws.model))}${aws.effort ? ` · ${esc(aws.effort)}` : ""}</span>` : ""}
+              ${typeof aws.live_tok_s === "number" && aws.live_tok_s > 0 ? `<span class="toks-badge">⚡ ${aws.live_tok_s.toFixed(1)} t/s</span>` : ""}
+              ${aws.tokens_est > 0 ? `<span class="chip">~${aws.tokens_est} tok</span>` : ""}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span class="turn-ts">LIVE 600ms</span>
+              <button type="button" class="btn btn-sm" data-jump-src="${esc(aws.source || "mcp")}" data-jump-id="${esc(aws.id)}">Inspect</button>
+            </div>
+          </div>
+          ${thinkBox}
+          ${toolBox}
+          ${textBox}
+        </div>`;
+    })
+    .join("");
 }
 
 function scrollStreamToBottom(smooth = false): void {
@@ -2618,7 +2750,9 @@ function renderRightStream(forceScrollBottom = false): void {
 
       timeline.sort((a, b) => (a.mtime !== b.mtime ? a.mtime - b.mtime : a.order - b.order));
       const ls = selectedDetail?.live_stream;
-      newKey = `th:${selectedThreadId}:${detailViewMode}:${msgs.length}:${swarmPosts.length}:${localWorkers.length}:${expandedCollapseIds.size}:${showAllThinking}:${isLinkedToChat()}:${ls?.is_streaming ? `${ls.thinking.length}:${ls.text.length}:${ls.active_tool}:${ls.live_tok_s}` : "0"}`;
+      const aws = selectedDetail?.active_worker_streams || [];
+      const awsSig = aws.map((w) => `${w.id}:${w.thinking.length}:${w.text.length}:${w.active_tool}:${w.live_tok_s ?? ""}`).join("|");
+      newKey = `th:${selectedThreadId}:${detailViewMode}:${msgs.length}:${swarmPosts.length}:${localWorkers.length}:${expandedCollapseIds.size}:${showAllThinking}:${isLinkedToChat()}:${ls?.is_streaming ? `${ls.thinking.length}:${ls.text.length}:${ls.active_tool}:${ls.live_tok_s}` : "0"}:${awsSig}`;
 
       const renderedChunks: string[] = [];
       let ti = 0;
@@ -2655,8 +2789,10 @@ function renderRightStream(forceScrollBottom = false): void {
         ti += 1;
       }
 
-      const liveCard = selectedSource !== "agy" ? renderLiveStreamCard(ls, th) : "";
+      const liveCard = renderLiveStreamCard(ls, th);
       if (liveCard) renderedChunks.push(liveCard);
+      const workerStreamsHtml = renderActiveWorkerStreams(aws);
+      if (workerStreamsHtml) renderedChunks.push(workerStreamsHtml);
 
       html = renderedChunks.filter(Boolean).join("");
       if (!html && isRunningStatus(th?.status)) {
@@ -2749,7 +2885,7 @@ function renderComposerControls(): void {
               <select id="ca-auth-mode" class="sel-input">
                 <option value="local_lan_no_auth" ${caAuthMode === "local_lan_no_auth" ? "selected" : ""}>Local LAN (no key)</option>
                 <option value="api_key_env" ${caAuthMode === "api_key_env" ? "selected" : ""}>Env Var Name</option>
-                <option value="secret_cmd_name" ${caAuthMode === "secret_cmd_name" ? "selected" : ""}>Orchee Secret Name</option>
+                <option value="orchee_secret_name" ${caAuthMode === "orchee_secret_name" ? "selected" : ""}>Orchee Secret Name</option>
               </select>
             </label>
             ${
@@ -2901,7 +3037,7 @@ function renderFleetSection(): void {
           <span class="kpi-sub">Local CLI &amp; subagents</span>
         </div>
       </div>`
-    : `<div class="panel"><div class="empty-state">Probing Zeta &amp; Delta engines…</div></div>`;
+    : `<div class="panel"><div class="empty-state">Probing local &amp; Delta engines…</div></div>`;
 
   const enginesHtml = snap
     ? `<div class="engine-grid">${snap.engines.map(renderEngineCard).join("")}</div>`
@@ -3701,7 +3837,7 @@ function bindGlobalEvents(): void {
     else if (t.id === "ca-protocol") {
       caProtocol = (t as HTMLSelectElement).value as "openai" | "anthropic";
     } else if (t.id === "ca-auth-mode") {
-      caAuthMode = (t as HTMLSelectElement).value as "local_lan_no_auth" | "api_key_env" | "secret_cmd_name";
+      caAuthMode = (t as HTMLSelectElement).value as "local_lan_no_auth" | "api_key_env" | "orchee_secret_name";
       const caSlot = document.getElementById("custom-api-slot");
       if (caSlot) caSlot.innerHTML = "";
       renderComposerControls();

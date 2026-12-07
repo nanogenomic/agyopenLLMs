@@ -4109,6 +4109,22 @@ def _fetch_thread_detail_sync(source: str, thread_id: str, limit: int) -> Dict[s
             latest_out = redact_secrets(str(j.get("answer") or j.get("error") or "")).strip()[:1600]
             if not latest_out and j.get("last_lines"):
                 latest_out = redact_secrets(" / ".join(j.get("last_lines") or [])).strip()[:1600]
+            is_j_run = str(j.get("status") or "").lower() in ("running", "queued", "active")
+            j_ls = None
+            if is_j_run and j.get("log_path"):
+                try:
+                    parsed_wls = parse_live_stream_log(j.get("log_path"), started_epoch=j.get("started_epoch"))
+                    parsed_wls["is_streaming"] = True
+                    j_ls = parsed_wls
+                    if not latest_out:
+                        if parsed_wls.get("text"):
+                            latest_out = str(parsed_wls["text"])[:1600]
+                        elif parsed_wls.get("thinking"):
+                            latest_out = f"[Thinking] {str(parsed_wls['thinking'])[-600:]}"
+                        elif parsed_wls.get("active_tool"):
+                            latest_out = f"[Tool] {parsed_wls['active_tool']}"
+                except Exception:
+                    j_ls = None
             k = ("mcp", jid)
             if k in lw_by_key:
                 cur = local_workers[lw_by_key[k]]
@@ -4116,6 +4132,10 @@ def _fetch_thread_detail_sync(source: str, thread_id: str, limit: int) -> Dict[s
                 cur["parent_job_id"] = cur.get("parent_job_id") or j.get("parent_job_id")
                 cur["model"] = str(j.get("model_id") or j.get("model") or cur.get("model") or "")
                 cur["effort"] = str(j.get("effort") or cur.get("effort") or "")
+                if j_ls is not None:
+                    cur["live_stream"] = j_ls
+                    if j_ls.get("live_tok_s") is not None:
+                        cur["tok_s"] = j_ls["live_tok_s"]
                 if latest_out:
                     cur["latest_output"] = latest_out
                 if j.get("finished_at") or j.get("started_at"):
@@ -4132,11 +4152,13 @@ def _fetch_thread_detail_sync(source: str, thread_id: str, limit: int) -> Dict[s
                     "backend": row["backend"],
                     "model": row["model"],
                     "effort": row["effort"],
+                    "tok_s": (j_ls.get("live_tok_s") if isinstance(j_ls, dict) else None) or row.get("tok_s"),
                     "tmux_session": None,
                     "parent_job_id": row.get("parent_job_id"),
                     "mtime": float(row.get("mtime") or time.time()),
                     "updated_utc": row["updated_utc"],
                     "latest_output": latest_out or str(row.get("prompt_preview") or ""),
+                    "live_stream": j_ls,
                 })
         local_workers.sort(
             key=lambda r: (
@@ -4169,6 +4191,39 @@ def _fetch_thread_detail_sync(source: str, thread_id: str, limit: int) -> Dict[s
             except Exception:
                 pass
 
+    active_worker_streams: List[Dict[str, Any]] = []
+    seen_aws: set[str] = set()
+    for lw in local_workers:
+        wls = lw.get("live_stream")
+        wid = str(lw.get("id") or "")
+        if not wid or wid in seen_aws:
+            continue
+        is_lw_run = str(lw.get("status") or "").lower() in ("running", "queued", "active")
+        if is_lw_run or (isinstance(wls, dict) and wls.get("is_streaming")):
+            seen_aws.add(wid)
+            wls_d = wls if isinstance(wls, dict) else {}
+            active_worker_streams.append({
+                "id": wid,
+                "source": lw.get("source"),
+                "title": lw.get("title"),
+                "role": lw.get("role"),
+                "backend": lw.get("backend"),
+                "model": lw.get("model"),
+                "effort": lw.get("effort"),
+                "status": lw.get("status"),
+                "is_streaming": bool(wls_d.get("is_streaming") or is_lw_run),
+                "thinking": str(wls_d.get("thinking") or ""),
+                "text": str(wls_d.get("text") or ""),
+                "active_tool": str(wls_d.get("active_tool") or ""),
+                "tokens_est": int(wls_d.get("tokens_est") or 0),
+                "live_tok_s": wls_d.get("live_tok_s") or lw.get("tok_s"),
+            })
+    for aws in payload.get("active_worker_streams") or []:
+        wid = str(aws.get("id") or "")
+        if wid and wid not in seen_aws:
+            seen_aws.add(wid)
+            active_worker_streams.append(aws)
+
     return {
         "ok": True,
         "source": src,
@@ -4176,6 +4231,7 @@ def _fetch_thread_detail_sync(source: str, thread_id: str, limit: int) -> Dict[s
         "thread": th,
         "messages": list(payload.get("messages") or []),
         "live_stream": live_stream or {"is_streaming": False, "thinking": "", "text": "", "active_tool": "", "tokens_est": 0, "live_tok_s": None},
+        "active_worker_streams": active_worker_streams,
         "tok_s": tok_s_val,
         "swarm_board": list(payload.get("swarm_board") or []),
         "swarm_board_total": int(payload.get("swarm_board_total") or len(payload.get("swarm_board") or [])),

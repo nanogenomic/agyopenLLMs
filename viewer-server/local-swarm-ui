@@ -3394,10 +3394,269 @@ def _resolve_agy_parent_for_thread(
 
 _AGY_SWARM_BOARD_CACHE: dict[str, tuple[float, int, float, int, dict[str, Any]]] = {}
 _AGY_SUBAGENTS_CACHE: dict[str, tuple[tuple[int, float, int], dict[str, tuple[dict[str, Any], float]]]] = {}
+_AGY_MODEL_PEEK_CACHE: dict[str, tuple[float, int, str]] = {}
+_SWARM_WORKER_ROLE_RE = re.compile(r"^Swarm\s+Worker\s*\(([^)]+)\)", re.I)
 _MENTION_RE = re.compile(r"@([a-z0-9][a-z0-9_-]{0,48})", re.I)
 
 
-def _read_agy_swarm_board(conv_id: str, max_posts: int = 150) -> dict[str, Any]:
+def _peek_agy_transcript_model(conv_id: str) -> str:
+    """Fast mtime-cached extraction of the latest responding model from an AGY conversation transcript."""
+    cid = (conv_id or "").strip()
+    if not cid or not _is_safe_thread_id(cid):
+        return ""
+    tr_p = _safe_path_under(AGY_BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl", AGY_BRAIN_DIR)
+    if tr_p is None or not tr_p.is_file():
+        return ""
+    try:
+        st = tr_p.stat()
+        mtime, fsize = float(st.st_mtime), int(st.st_size)
+    except Exception:
+        return ""
+    cached = _AGY_MODEL_PEEK_CACHE.get(cid)
+    if cached and cached[0] == mtime and cached[1] == fsize:
+        return cached[2]
+    found_model = ""
+    try:
+        # Read tail first (captures latest model after mid-conversation switches), fall back to head
+        chunks: list[bytes] = []
+        with tr_p.open("rb") as f:
+            if fsize > 96 * 1024:
+                f.seek(fsize - 96 * 1024)
+                chunks.append(f.read())
+                f.seek(0)
+                chunks.append(f.read(32 * 1024))
+            else:
+                chunks.append(f.read())
+        for raw_b in chunks:
+            lines = raw_b.decode("utf-8", "replace").splitlines()
+            for ln in reversed(lines):
+                if '"model"' not in ln and '"model_id"' not in ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                m = str(rec.get("model") or rec.get("model_id") or "").strip()
+                if m:
+                    found_model = redact_secrets(m)
+                    break
+            if found_model:
+                break
+    except Exception:
+        found_model = ""
+    if len(_AGY_MODEL_PEEK_CACHE) > 512:
+        _AGY_MODEL_PEEK_CACHE.clear()
+    _AGY_MODEL_PEEK_CACHE[cid] = (mtime, fsize, found_model)
+    return found_model
+
+
+def _parse_agy_live_stream(
+    tr_path: Path | None,
+    is_running: bool = False,
+    model: str = "",
+    agent_label: str = "",
+) -> dict[str, Any]:
+    """Extract live streaming state from an active AGY transcript.jsonl tail."""
+    empty: dict[str, Any] = {
+        "is_streaming": False,
+        "thinking": "",
+        "text": "",
+        "active_tool": "",
+        "tokens_est": 0,
+        "live_tok_s": None,
+        "model": model,
+        "agent_label": agent_label,
+    }
+    if tr_path is None or not tr_path.is_file():
+        return empty
+    try:
+        st = tr_path.stat()
+        fsize = int(st.st_size)
+        age_s = max(0.0, time.time() - float(st.st_mtime))
+    except Exception:
+        return empty
+    if fsize <= 0 or (not is_running and age_s > 25.0):
+        return empty
+    try:
+        with tr_path.open("rb") as f:
+            if fsize > 128 * 1024:
+                f.seek(fsize - 128 * 1024)
+                raw_lines = f.read().decode("utf-8", "replace").splitlines()[1:]
+            else:
+                raw_lines = f.read().decode("utf-8", "replace").splitlines()
+    except Exception:
+        return empty
+
+    thinking = ""
+    text = ""
+    active_tool = ""
+    cur_model = model
+    for ln in reversed(raw_lines[-40:]):
+        ln = ln.strip()
+        if not ln.startswith("{"):
+            continue
+        try:
+            rec = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rt = str(rec.get("type") or "").strip().lower()
+        if rt in ("planner_response", "assistant_response", "model_response"):
+            cur_model = redact_secrets(str(rec.get("model") or cur_model or "")).strip()
+            t_raw = rec.get("thinking") or rec.get("thought") or rec.get("reasoning") or ""
+            if isinstance(t_raw, str) and t_raw.strip():
+                thinking = redact_secrets(t_raw.strip())[-4000:]
+            c_raw = rec.get("content") or rec.get("text") or ""
+            if isinstance(c_raw, str) and c_raw.strip():
+                text = redact_secrets(c_raw.strip())[-4000:]
+            tcs = rec.get("tool_calls") or []
+            if isinstance(tcs, list) and tcs:
+                last_tc = tcs[-1]
+                if isinstance(last_tc, dict) and last_tc.get("name"):
+                    nm = str(last_tc["name"])
+                    brief = _format_tool_args_brief(nm, last_tc.get("args") or last_tc.get("arguments"))
+                    active_tool = f"{nm}({brief[:80]})" if brief else nm
+            break
+        if rt in ("user_input", "user_request"):
+            break
+
+    is_active_now = bool(is_running and (age_s <= 45.0 or bool(active_tool) or bool(thinking) or bool(text)))
+    tokens_est = max(0, (len(thinking) + len(text)) // 4)
+    return {
+        "is_streaming": is_active_now,
+        "thinking": thinking,
+        "text": text,
+        "active_tool": redact_secrets(active_tool)[:200],
+        "tokens_est": int(tokens_est),
+        "live_tok_s": None,
+        "model": cur_model,
+        "agent_label": agent_label,
+    }
+
+
+def _parse_live_jsonl_stream(
+    sess_path: Path | None,
+    is_live: bool = False,
+    model: str = "",
+    agent_label: str = "",
+    fallback_tok_s: float | None = None,
+) -> dict[str, Any]:
+    """Extract live streaming state from an active pi/omp JSONL session tail."""
+    empty: dict[str, Any] = {
+        "is_streaming": False,
+        "thinking": "",
+        "text": "",
+        "active_tool": "",
+        "tokens_est": 0,
+        "live_tok_s": fallback_tok_s,
+        "model": model,
+        "agent_label": agent_label,
+    }
+    if sess_path is None or not sess_path.is_file():
+        return empty
+    try:
+        st = sess_path.stat()
+        fsize = int(st.st_size)
+        age_s = max(0.0, time.time() - float(st.st_mtime))
+    except Exception:
+        return empty
+    if fsize <= 0 or (not is_live and age_s > 25.0):
+        return empty
+    # First try event-stream parsing in case this file contains streaming message_update events
+    ev_stream = _parse_live_stream_log(sess_path, is_running=bool(is_live or age_s <= 25.0))
+    if ev_stream.get("is_streaming"):
+        ev_stream["model"] = model
+        ev_stream["agent_label"] = agent_label
+        if ev_stream.get("live_tok_s") is None:
+            ev_stream["live_tok_s"] = fallback_tok_s
+        return ev_stream
+
+    # Otherwise inspect trailing persisted assistant/tool turn when actively updating (age <= 25s)
+    if age_s > 25.0:
+        return empty
+    try:
+        with sess_path.open("rb") as f:
+            if fsize > 128 * 1024:
+                f.seek(fsize - 128 * 1024)
+                raw_lines = f.read().decode("utf-8", "replace").splitlines()[1:]
+            else:
+                raw_lines = f.read().decode("utf-8", "replace").splitlines()
+    except Exception:
+        return empty
+
+    thinking = ""
+    text = ""
+    active_tool = ""
+    cur_model = model
+    for ln in reversed(raw_lines[-30:]):
+        ln = ln.strip()
+        if not ln.startswith("{"):
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or obj.get("type") != "message":
+            continue
+        m = obj.get("message")
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        if role == "assistant":
+            if m.get("model"):
+                cur_model = redact_secrets(str(m["model"]))
+            content = m.get("content")
+            if isinstance(content, list):
+                t_parts: list[str] = []
+                x_parts: list[str] = []
+                for b in content:
+                    if not isinstance(b, dict):
+                        continue
+                    bt = str(b.get("type") or "")
+                    if bt in ("thinking", "reasoning"):
+                        th = str(b.get("thinking") or b.get("text") or "").strip()
+                        if th:
+                            t_parts.append(th)
+                    elif bt in ("text", "output_text"):
+                        tx = str(b.get("text") or "").strip()
+                        if tx:
+                            x_parts.append(tx)
+                    elif bt in ("toolCall", "tool_use", "tool_call"):
+                        nm = str(b.get("name") or "").strip()
+                        if nm:
+                            brief = _format_tool_args_brief(nm, b.get("arguments") or b.get("input"))
+                            active_tool = f"{nm}({brief[:80]})" if brief else nm
+                thinking = redact_secrets("\n".join(t_parts))[-4000:]
+                text = redact_secrets("\n".join(x_parts))[-4000:]
+            elif isinstance(content, str):
+                text = redact_secrets(content.strip())[-4000:]
+            if m.get("stopReason") != "toolUse":
+                active_tool = ""
+            break
+        if role == "user":
+            break
+    has_payload = bool(thinking or text or active_tool)
+    return {
+        "is_streaming": bool(has_payload and age_s <= 25.0),
+        "thinking": thinking,
+        "text": text,
+        "active_tool": redact_secrets(active_tool)[:200],
+        "tokens_est": max(0, (len(thinking) + len(text)) // 4),
+        "live_tok_s": fallback_tok_s,
+        "model": cur_model,
+        "agent_label": agent_label,
+    }
+
+
+def _read_agy_swarm_board(
+    conv_id: str,
+    max_posts: int = 150,
+    agy_subagents: list[dict[str, Any]] | None = None,
+    coord_model: str = "",
+) -> dict[str, Any]:
     empty_doc: dict[str, Any] = {
         "posts": [],
         "total": 0,
@@ -3431,12 +3690,33 @@ def _read_agy_swarm_board(conv_id: str, max_posts: int = 150) -> dict[str, Any]:
     except Exception:
         return empty_doc
 
+    agent_model_map: dict[str, str] = {}
+    if coord_model:
+        agent_model_map["coordinator"] = coord_model
+    for s in agy_subagents or []:
+        sm = str(s.get("model") or "").strip()
+        if not sm:
+            continue
+        role_s = str(s.get("role") or s.get("title") or "").strip()
+        wm = _SWARM_WORKER_ROLE_RE.match(role_s)
+        if wm:
+            agent_model_map[wm.group(1).strip().lower()] = sm
+        if role_s:
+            agent_model_map[role_s.lower()] = sm
+
     lim = max(1, min(int(max_posts or 150), 300))
     cached = _AGY_SWARM_BOARD_CACHE.get(conv_id)
     if cached and cached[0] == b_mtime and cached[1] == b_size and cached[2] == s_mtime and cached[3] == s_size:
         doc = cached[4]
+        out_posts = []
+        for p in (doc.get("posts") or [])[-lim:]:
+            dp = dict(p)
+            if not dp.get("model"):
+                ag_k = str(dp.get("agent") or "").strip().lower()
+                dp["model"] = agent_model_map.get(ag_k, "")
+            out_posts.append(dp)
         return {
-            "posts": [dict(p) for p in (doc.get("posts") or [])[-lim:]],
+            "posts": out_posts,
             "total": int(doc.get("total") or 0),
             "last_ts": doc.get("last_ts"),
             "last_mtime": doc.get("last_mtime"),
@@ -3487,9 +3767,11 @@ def _read_agy_swarm_board(conv_id: str, max_posts: int = 150) -> dict[str, Any]:
                 txt = redact_secrets(str(obj.get("text") or "")).strip()
                 mentions = list(dict.fromkeys(_MENTION_RE.findall(txt)))
                 low_txt = txt.lower()
+                ag_name = redact_secrets(str(obj.get("agent") or "unknown"))
                 posts.append({
                     "seq": int(obj.get("seq") or 0),
-                    "agent": redact_secrets(str(obj.get("agent") or "unknown")),
+                    "agent": ag_name,
+                    "model": redact_secrets(str(obj.get("model") or agent_model_map.get(ag_name.strip().lower(), ""))).strip(),
                     "text": txt[:8000],
                     "kind": str(obj.get("kind") or "post"),
                     "request_id": str(obj.get("request_id") or ""),
@@ -3601,10 +3883,12 @@ def _read_agy_subagents(conv_id: str, by_id: dict[str, dict[str, Any]]) -> list[
                     mtime = float(tr_sub.stat().st_mtime)
                 except Exception:
                     pass
+        sub_model = _peek_agy_transcript_model(sub_id)
         items.append({
             "id": sub_id,
             "role": role,
             "type_name": type_name,
+            "model": sub_model,
             "state": state,
             "active": bool(active),
             "title": title,
@@ -4207,10 +4491,65 @@ _SYS_PEER_SENDER_RE = re.compile(
 _SYS_TASK_SENDER_RE = re.compile(r"\bsender=[^\s]+/task-\d+\b", re.I)
 
 
+def _resolve_peer_identity(
+    sid: str,
+    by_id: dict[str, dict[str, Any]],
+    by_short: dict[str, dict[str, Any]],
+    parent_subagents: list[dict[str, Any]] | None = None,
+) -> tuple[str, str, str, str]:
+    """Resolve (label, model, kind, full_id) for any AGY peer/subagent sender ID."""
+    sid_l = (sid or "").strip().lower()
+    sid8 = sid_l[:8]
+    full_id = sid_l
+    label = ""
+    model = ""
+    kind = "peer_lane"
+
+    # 1. Check parent conversation's own AGY subagents first (catches 86f9628a -> Peer Design & 2200AD Math Explorer!)
+    for s in parent_subagents or []:
+        scid = str(s.get("id") or "").strip().lower()
+        if scid == sid_l or (sid8 and scid.startswith(sid8)):
+            full_id = scid or full_id
+            role_s = str(s.get("role") or "").strip()
+            title_s = str(s.get("title") or "").strip()
+            label = role_s or title_s or sid8
+            model = str(s.get("model") or "").strip()
+            kind = "swarm_worker" if _SWARM_WORKER_ROLE_RE.match(label) else "subagent"
+            break
+
+    # 2. Check conversation_summaries.db index (top-level peer lanes or other known convs)
+    if not label or not model:
+        srec = by_id.get(full_id) or by_id.get(sid_l) or by_short.get(sid8)
+        if srec:
+            full_id = str(srec.get("conv_id") or full_id)
+            if not label:
+                label = redact_secrets(str(srec.get("title") or "")).strip()
+            if srec.get("parent_id") and kind == "peer_lane":
+                kind = "subagent"
+
+    # 3. Direct brain dir resolution when given an 8-char prefix or unlisted subagent
+    if len(full_id) < 36 and sid8 and _is_safe_thread_id(sid8):
+        try:
+            for cand in AGY_BRAIN_DIR.glob(f"{sid8}*"):
+                if cand.is_dir() and len(cand.name) == 36:
+                    full_id = cand.name
+                    break
+        except Exception:
+            pass
+
+    if not model and full_id:
+        model = _peek_agy_transcript_model(full_id)
+
+    if not label:
+        label = sid8.upper() if sid8 else "Peer"
+    return redact_secrets(label).strip(), redact_secrets(model).strip(), kind, full_id
+
+
 def _classify_agy_system_message(
     raw_sys: str,
     by_id: dict[str, dict[str, Any]],
     by_short: dict[str, dict[str, Any]],
+    parent_subagents: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     stripped = re.sub(
         r"</?SYSTEM_MESSAGE>|The following is a <SYSTEM_MESSAGE>.*?pay attention to\.\s*",
@@ -4225,6 +4564,8 @@ def _classify_agy_system_message(
             "title": "AGY Harness · Plan Handoff",
             "sender_label": "AGY Harness",
             "sender_id": "",
+            "sender_model": "",
+            "sender_kind": "system",
             "text": redact_secrets(stripped)[:2500],
         }
     if ("task id " in low and "finished" in low) or _SYS_TASK_SENDER_RE.search(raw_sys):
@@ -4235,20 +4576,24 @@ def _classify_agy_system_message(
             "title": "Background Task Result",
             "sender_label": "Background Task",
             "sender_id": "",
+            "sender_model": "",
+            "sender_kind": "task",
             "text": redact_secrets(body)[:2500],
         }
     pm = _SYS_PEER_SENDER_RE.search(raw_sys)
     if pm:
         sid = pm.group(1).lower()
-        srec = by_id.get(sid) or by_short.get(sid[:8])
-        slabel = redact_secrets(str((srec or {}).get("title") or sid[:8])).strip()
+        slabel, smodel, skind, full_sid = _resolve_peer_identity(sid, by_id, by_short, parent_subagents=parent_subagents)
         content_m = re.search(r"\bcontent=(.*)$", stripped, re.S)
         body = content_m.group(1).strip() if content_m else stripped
+        kind_tag = "Subagent" if skind == "subagent" else ("Swarm Worker" if skind == "swarm_worker" else "Peer Lane")
         return {
             "system_kind": "peer_message",
-            "title": f"Peer Agent · {slabel}",
+            "title": f"{kind_tag} · {slabel}",
             "sender_label": slabel,
-            "sender_id": sid,
+            "sender_id": full_sid[:8] if full_sid else sid[:8],
+            "sender_model": smodel,
+            "sender_kind": skind,
             "text": redact_secrets(body)[:3500],
         }
     if "[quota]" in low:
@@ -4257,6 +4602,8 @@ def _classify_agy_system_message(
             "title": "Quota Notice",
             "sender_label": "Quota Monitor",
             "sender_id": "",
+            "sender_model": "",
+            "sender_kind": "system",
             "text": redact_secrets(stripped)[:2500],
         }
     return {
@@ -4264,17 +4611,24 @@ def _classify_agy_system_message(
         "title": "System Prompt / Runtime",
         "sender_label": "Runtime",
         "sender_id": "",
+        "sender_model": "",
+        "sender_kind": "system",
         "text": redact_secrets(stripped)[:2500],
     }
 
 
-def _parse_agy_transcript(tr_path: Path, max_messages: int = 160) -> list[dict[str, Any]]:
+def _parse_agy_transcript(
+    tr_path: Path,
+    max_messages: int = 160,
+    parent_subagents: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     if not tr_path.is_file():
         return []
     by_id, by_short = _load_agy_summaries()
+    sub_sig = len(parent_subagents or [])
     try:
         st = tr_path.stat()
-        ck = str(tr_path)
+        ck = f"{tr_path}::{sub_sig}"
         cached = _AGY_TRANSCRIPT_CACHE.get(ck)
         if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
             return [dict(m) for m in cached[2][-max_messages:]]
@@ -4375,7 +4729,7 @@ def _parse_agy_transcript(tr_path: Path, max_messages: int = 160) -> list[dict[s
             raw_sys = _ext_txt(rec.get("content") or rec.get("text") or "")
             if "[swarm] new board message" in raw_sys or "[board] the latest message is #" in raw_sys:
                 continue
-            cls = _classify_agy_system_message(raw_sys, by_id, by_short)
+            cls = _classify_agy_system_message(raw_sys, by_id, by_short, parent_subagents=parent_subagents)
             if cls["text"]:
                 messages.append({
                     "index": len(messages) + 1,
@@ -4383,6 +4737,9 @@ def _parse_agy_transcript(tr_path: Path, max_messages: int = 160) -> list[dict[s
                     "system_kind": cls["system_kind"],
                     "sender_label": cls["sender_label"],
                     "sender_id": cls["sender_id"],
+                    "sender_model": cls.get("sender_model", ""),
+                    "sender_kind": cls.get("sender_kind", ""),
+                    "model": cls.get("sender_model", ""),
                     "ts": ts,
                     "mtime": ep,
                     "title": cls["title"],
@@ -4396,7 +4753,7 @@ def _parse_agy_transcript(tr_path: Path, max_messages: int = 160) -> list[dict[s
     out = _coalesce_tool_batches(messages, max_messages=max(max_messages, 200), min_substantive=80)
     if len(_AGY_TRANSCRIPT_CACHE) > 64:
         _AGY_TRANSCRIPT_CACHE.clear()
-    _AGY_TRANSCRIPT_CACHE[str(tr_path)] = (st.st_mtime, st.st_size, out)
+    _AGY_TRANSCRIPT_CACHE[ck] = (st.st_mtime, st.st_size, out)
     return out[-max_messages:]
 
 
@@ -4544,14 +4901,26 @@ def _collect_linked_local_workers(cid: str, max_workers: int = 35) -> list[dict[
         src = str(t.get("source") or "")
         tid = str(t.get("id") or "")
         latest_out = ""
+        worker_ls: dict[str, Any] | None = None
+        is_w_running = str(t.get("status") or "").lower() in ("running", "queued", "active")
         if src == "mcp":
             if jobs_by_id is None:
                 jobs_by_id = {str(j.get("job_id") or ""): j for j in _load_mcp_jobs_merged()}
             job = jobs_by_id.get(tid) or {}
             latest_out = redact_secrets(str(job.get("answer") or job.get("error") or "")).strip()
-            if not latest_out and str(t.get("status") or "") == "running":
+            if is_w_running:
                 lp = _safe_path_under(job.get("log_path"), MCP_STATE_DIR)
-                latest_out = redact_secrets(_read_log_tail(lp, max_bytes=4096, max_lines=10)).strip()
+                st_ep = _iso_to_epoch(job.get("started_at")) or (float(job["started_epoch"]) if isinstance(job.get("started_epoch"), (int, float)) else None)
+                worker_ls = _parse_live_stream_log(lp, started_epoch=st_ep, is_running=True)
+                if not latest_out:
+                    if worker_ls.get("text"):
+                        latest_out = str(worker_ls["text"])
+                    elif worker_ls.get("thinking"):
+                        latest_out = f"[Thinking] {worker_ls['thinking'][-600:]}"
+                    elif worker_ls.get("active_tool"):
+                        latest_out = f"[Tool] {worker_ls['active_tool']}"
+                    else:
+                        latest_out = redact_secrets(_read_log_tail(lp, max_bytes=4096, max_lines=10)).strip()
         elif src in ("omp", "pi"):
             sf = t.get("session_file")
             if sf and Path(sf).is_file():
@@ -4560,6 +4929,14 @@ def _collect_linked_local_workers(cid: str, max_workers: int = 35) -> list[dict[
                     if (m.get("role") == "assistant" or m.get("is_error")) and str(m.get("text") or "").strip():
                         latest_out = redact_secrets(str(m.get("text") or "")).strip()
                         break
+                if is_w_running:
+                    worker_ls = _parse_live_jsonl_stream(
+                        Path(sf),
+                        is_live=True,
+                        model=str(t.get("model") or ""),
+                        agent_label=f"{t.get('role') or src} · {src}",
+                        fallback_tok_s=t.get("tok_s"),
+                    )
         elif src == "tmux":
             prev = str(t.get("pane_preview") or "").strip()
             if prev:
@@ -4570,6 +4947,7 @@ def _collect_linked_local_workers(cid: str, max_workers: int = 35) -> list[dict[
         if latest_out.startswith("[Orca: your other chats"):
             parts = re.split(r"\n>>>\s*\n+", latest_out, maxsplit=1)
             latest_out = parts[1].strip() if len(parts) > 1 else ""
+        live_tok_s = (worker_ls.get("live_tok_s") if isinstance(worker_ls, dict) and worker_ls.get("live_tok_s") else None) or t.get("tok_s")
         out.append({
             "id": tid,
             "source": src,
@@ -4579,12 +4957,13 @@ def _collect_linked_local_workers(cid: str, max_workers: int = 35) -> list[dict[
             "backend": str(t.get("backend") or src),
             "model": str(t.get("model") or ""),
             "effort": str(t.get("effort") or ""),
-            "tok_s": t.get("tok_s"),
+            "tok_s": live_tok_s,
             "tmux_session": t.get("tmux_session"),
             "parent_job_id": t.get("parent_job_id"),
             "mtime": float(t.get("mtime") or 0.0),
             "updated_utc": str(t.get("updated_utc") or ""),
             "latest_output": latest_out[:1600],
+            "live_stream": worker_ls,
         })
     return out
 
@@ -4613,7 +4992,8 @@ def collect_thread_detail(source: str, thread_id: str, max_messages: int = 200) 
         if bdir is None:
             return 404, {"ok": False, "error": "thread_not_found"}
         tr_p = bdir / ".system_generated" / "logs" / "transcript.jsonl"
-        messages = _parse_agy_transcript(tr_p, max_messages=max_messages)
+        agy_subagents = _read_agy_subagents(cid, by_id)
+        messages = _parse_agy_transcript(tr_p, max_messages=max_messages, parent_subagents=agy_subagents)
         ho = next((h for h in handoffs if str(h.get("conv_id") or "") == cid), None)
         artifacts_meta: list[dict[str, Any]] = []
         for art in _AGY_PRIORITY_ARTIFACTS:
@@ -4659,11 +5039,31 @@ def collect_thread_detail(source: str, thread_id: str, max_messages: int = 200) 
                 m.setdefault("agent_label", agent_label)
                 if not m.get("model") and latest_model:
                     m["model"] = latest_model
-        board_doc = _read_agy_swarm_board(cid, max_posts=150)
-        agy_subagents = _read_agy_subagents(cid, by_id)
+        board_doc = _read_agy_swarm_board(cid, max_posts=150, agy_subagents=agy_subagents, coord_model=latest_model)
         local_workers = _collect_linked_local_workers(cid)
-        is_running = bool(rec and "RUNNING" in rec.get("status_raw", "").upper()) or any(s.get("active") for s in agy_subagents)
+        is_running = bool(rec and "RUNNING" in rec.get("status_raw", "").upper()) or any(s.get("active") for s in agy_subagents) or any(str(w.get("status") or "").lower() in ("running", "queued", "active") for w in local_workers)
         status = "active" if is_running else (str(ho.get("status")) if ho and ho.get("status") else "idle")
+        agy_live_stream = _parse_agy_live_stream(tr_p, is_running=bool(rec and "RUNNING" in rec.get("status_raw", "").upper()), model=latest_model, agent_label=agent_label)
+        active_worker_streams: list[dict[str, Any]] = []
+        for lw in local_workers:
+            wls = lw.get("live_stream")
+            if isinstance(wls, dict) and (wls.get("is_streaming") or str(lw.get("status") or "").lower() in ("running", "queued", "active")):
+                active_worker_streams.append({
+                    "id": lw.get("id"),
+                    "source": lw.get("source"),
+                    "title": lw.get("title"),
+                    "role": lw.get("role"),
+                    "backend": lw.get("backend"),
+                    "model": lw.get("model"),
+                    "effort": lw.get("effort"),
+                    "status": lw.get("status"),
+                    "is_streaming": bool(wls.get("is_streaming") or str(lw.get("status") or "").lower() == "running"),
+                    "thinking": str(wls.get("thinking") or ""),
+                    "text": str(wls.get("text") or ""),
+                    "active_tool": str(wls.get("active_tool") or ""),
+                    "tokens_est": int(wls.get("tokens_est") or 0),
+                    "live_tok_s": wls.get("live_tok_s") or lw.get("tok_s"),
+                })
         return 200, {
             "ok": True,
             "source": "agy",
@@ -4694,6 +5094,8 @@ def collect_thread_detail(source: str, thread_id: str, max_messages: int = 200) 
                 "updated_utc": _epoch_to_iso((rec or {}).get("mtime") or time.time()),
             },
             "messages": messages,
+            "live_stream": agy_live_stream,
+            "active_worker_streams": active_worker_streams,
             "swarm_board": board_doc.get("posts") or [],
             "swarm_board_total": int(board_doc.get("total") or 0),
             "swarm_info": board_doc.get("swarm"),
@@ -4911,13 +5313,20 @@ def collect_thread_detail(source: str, thread_id: str, max_messages: int = 200) 
         if not t_obj["agy_conv_id"] and lid != "standalone":
             t_obj["agy_conv_id"] = lid
             t_obj["agy_conv_title"] = ltitle
+        pi_live_stream = _parse_live_jsonl_stream(
+            sess_p,
+            is_live=is_live,
+            model=src_model,
+            agent_label=src_agent_label,
+            fallback_tok_s=meta.get("tok_s"),
+        )
         return 200, {
             "ok": True,
             "source": src,
             "id": str(meta.get("session_id") or thread_id),
             "thread": t_obj,
             "messages": messages,
-            "live_stream": {"is_streaming": False, "thinking": "", "text": "", "active_tool": "", "tokens_est": 0, "live_tok_s": meta.get("tok_s")},
+            "live_stream": pi_live_stream,
             "tok_s": meta.get("tok_s"),
             "raw_log_tail": raw_tail,
             "meta": {
