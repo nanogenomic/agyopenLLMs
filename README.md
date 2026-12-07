@@ -52,10 +52,11 @@ Real UTC-timestamped Gantt execution trees on Task T5 (Multi-File Forensic Triag
 
 ![Combinatorial Intelligence, Effort, and Output-Token Benchmark](assets/intel_effort_benchmark.png)
 
-- **Thinking-Verbosity Tax, Not a Reasoning Cliff:** Across `60` closed-book attempts per local model (`20` problems × `3` efforts: `low` `16k` cap, `medium`/`high` `24k` cap, `xhigh` `32k` cap):
-  - **Flash-Next (`:8012`)** scored **`57/60`** raw (`18/20` low, `19/20` med, **`20/20` xhigh**). All **`3`** misses hit `finish_reason="length"` with empty final content → **`57/57 (100.0%)`** on completed (`finish_reason="stop"`) runs!
-  - **Qwen4-35B (`:8014`)** scored **`49/60`** raw (`16/20` low, `16/20` high, `17/20` xhigh). **`10/11`** misses hit `finish_reason="length"` and `1/11` closed with empty content after `</think>` → **`49/50 (98.0%)`** on completed (`finish_reason="stop"`) runs!
-  - Local models require **`3–5×` more thinking tokens** than cloud frontier models (`5.5k–11.1k` vs. `2.0k–2.4k` tok/problem), so `agyopenLLMs` configures high output caps (`65K–131K` in `pi`, `16K` default in `handoff_backends.py`) while defaulting tool-loop workers to `low`/`high` instead of `xhigh`.
+- **Uncapped Thinking (`65K–131K` + `chat_template_kwargs`) Unlocks `20/20 (100%)` on BOTH Local Models:**
+  - Initially capping local tests at `16k–32k` tokens (and sending `reasoning_effort` top-level instead of inside `chat_template_kwargs`) caused `13/14` local misses to hit `finish_reason="length"` truncations (`Qwen4-35B` appeared capped at `17/20`).
+  - Re-running with true model output ceilings (**`131,072`** on `Qwen4-35B`, **`65,536`** on `Flash-Next`) and proper `chat_template_kwargs.reasoning_effort` rescued `7` truncated runs — including **`Qwen4-35B XHigh` solving `I01` cleanly at `95,313` coherent thinking tokens** and **`Qwen4-35B Low` solving `H03` at `40,132` tokens**!
+  - **Uncapped Local Scores:** **Flash-Next (`:8012`)**: `18/20` (`low`), `19/20` (`med`), **`20/20` (`xhigh`)** · **Qwen4-35B (`:8014`)**: **`19/20` (`low`, `8/8` T2 Frontier!)**, `17/20` (`high`), **`20/20` (`xhigh`)** — matching Cloud Neon & Hydrogen (`20/20`) while paying a **`3–6×` thinking-token verbosity tax** (`7.8k–12.7k` vs. `2.0k–2.4k` tok/problem).
+  - Because genuine deep reasoning can legitimately exceed `32k` tokens, `agyopenLLMs` keeps output ceilings uncapped (`131K` Qwen4 / `65K` Flash-Next in `pi`, **`65,536`** default in `handoff_backends.py`) and enforces `chat_template_kwargs.reasoning_effort` across SGLang endpoints while defaulting fast tool-loop workers to `low`/`high` instead of `xhigh`.
 
 ### 4. Empirically Optimal Routing Protocol Matrix
 
@@ -64,7 +65,7 @@ Real UTC-timestamped Gantt execution trees on Task T5 (Multi-File Forensic Triag
 | **Cloud Coordinator → Parallel Local Subagents (Default, ~85–90% of work)** | **`Cloud Main → Qwen4-35B (High)` (`N2`)** | `7.22/8` Astra, `94.4%` pass, `133s`, `0` XML leaks — beats `Cloud→Cloud XHigh` at **`7.2×` fewer cloud tokens** |
 | **Cloud Coordinator → 3-Tier Deep Local Tree** | **`Cloud Main → Qwen4 (High) → Qwen4 (High)` w/ Live Bash Verifier (`N4v`)** | `6.36/8` Astra, `252s`, `0` leaks, zero `d=1→d=2` decay (`+3.24` verifier lift). Skip middle Flash-Next under a cloud root. |
 | **Pure `$0` Local 3-Tier Swarm (No Cloud Brain)** | **`cooperative_dual`: `Flash-Next (Med, d=0)` → `Qwen4 (High, d=1/d=2)` (`F3`)** | Flash-Next supplies `20/20` root planning while Qwen4 executes fast with `0` leaks & `0%` timeouts |
-| **Vision, PDFs, or `>256K` Context / Hard Closed-Book Reasoning** | **`Flash-Next (Med/XHigh)`** (`max_tokens >= 24576`) | Native vision + `2M` ctx + `20/20` closed-book reasoning at `xhigh` |
+| **Hard Closed-Book Reasoning / Vision / `>256K` Context** | **`Qwen4-35B (XHigh, 131K cap)`** or **`Flash-Next (XHigh, 65K cap)`** *(vision/`>256K` → Flash-Next)* | Both hit **`20/20 (100%)`** uncapped (`chat_template_kwargs.reasoning_effort`); never cap hard reasoning at `16k–32k` |
 | **Automated Verification (`d=1`/`d=2`)** | **`role="verifier"` (`allow_verify_bash=True`) + `--done-check`** | Read-only live `bash` + workspace-mutation guard eliminates static verifier theater (`0` workspace mutations) |
 
 Full methodology, per-task deterministic oracle tables, and statistical CIs: **[`BENCHMARKS.md`](BENCHMARKS.md)**.

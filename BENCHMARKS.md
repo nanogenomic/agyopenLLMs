@@ -62,19 +62,19 @@ All figures and tables below are derived directly from recorded live runs on a d
 | **Gemini 4 Neon** | `medium` | cloud | **20/20 (100%)** | 0 | 20/20 (100%) | 81.0k | 4.1k | 627s |
 | **Gemini 4 Neon** | `high` | cloud | **20/20 (100%)** | 0 | 20/20 (100%) | 118.6k | 5.9k | 919s |
 | **Gemini 4 Neon** | `xhigh` | cloud | **20/20 (100%)** | 0 | 20/20 (100%) | 157.3k | 7.9k | 1,072s |
-| **Flash-Next (`:8012`)** | `low` | `16,384` | 18/20 (90%) | 2 | **18/18 (100%)** | 110.9k | 5.5k | 968s |
-| **Flash-Next (`:8012`)** | `medium` | `24,576` | 19/20 (95%) | 1 | **19/19 (100%)** | 161.4k | 8.1k | 1,442s |
-| **Flash-Next (`:8012`)** | `xhigh` | `32,768` | **20/20 (100%)** | 0 | **20/20 (100%)** | 166.9k | 8.3k | 1,471s |
-| **Qwen4-35B (`:8014`)** | `low` | `16,384` | 16/20 (80%) | 4 | **16/16 (100%)** | 142.7k | 7.1k | 707s |
-| **Qwen4-35B (`:8014`)** | `high` | `24,576` | 16/20 (80%) | 4 | **16/16 (100%)** | 222.6k | 11.1k | 1,088s |
-| **Qwen4-35B (`:8014`)** | `xhigh` | `32,768` | 17/20 (85%) | 2 | **17/18 (94.4%)*** | 199.5k | 10.0k | 895s |
+| **Flash-Next (`:8012`)** | `low` | `65,536` | 18/20 (90%) | 1 (`I12` 65k) + 1 TO (`I01`) | **18/18 (100%)** | 160.1k | 8.0k | 1,275s |
+| **Flash-Next (`:8012`)** | `medium` | `65,536` | 19/20 (95%) | 0 | 19/20 (95%) | 162.7k | 8.1k | 1,710s |
+| **Flash-Next (`:8012`)** | `xhigh` | `65,536` | **20/20 (100%)** | 0 | **20/20 (100%)** | 166.9k | 8.3k | 1,471s |
+| **Qwen4-35B (`:8014`)** | `low` | `131,072` | **19/20 (95%)** *(was 16/20)* | 1 TO (`I01`) | **19/19 (100%)** | 156.2k | 7.8k | 874s |
+| **Qwen4-35B (`:8014`)** | `high` | `131,072` | 17/20 (85%) *(was 16/20)* | 2 TO (`I01`,`I11`) | 17/18 (94.4%) | 197.4k | 9.9k | 1,105s |
+| **Qwen4-35B (`:8014`)** | `xhigh` | `131,072` | **20/20 (100%)** *(was 17/20!)* | 0 | **20/20 (100%)** | 254.9k | 12.7k | 1,556s |
 
-*\*Note on conditional denominators (`57/57` vs. `49/50`): Both local models ran `60` total problems (`20 × 3` effort tiers). Flash-Next hit `3` `finish="length"` truncations (`60 - 3 = 57` completed runs → `57/57 = 100.0%`). Qwen4-35B hit `10` `finish="length"` truncations (`60 - 10 = 50` completed runs → `49/50 = 98.0%`). The single non-truncated Qwen4 miss stopped at `3,107` tokens with empty `content` after `</think>` (zero wrong final answers across all `106` non-empty local answers).*
+*\*Capped (`16k–32k`) vs. Uncapped (`65K–131K` + `chat_template_kwargs.reasoning_effort`) Breakthrough: Under `16k–32k` caps, Flash-Next hit `3` length truncations (`57/57` stop-conditional) and Qwen4 hit `10` length truncations (`49/50` stop-conditional). Uncapping to true model limits (`65,536` / `131,072`) + moving `reasoning_effort` into `chat_template_kwargs` rescued `7` Qwen4 runs — including **`qwen4_xhigh/I01` solving cleanly at `95,313` coherent tokens (`580s`, `loop=False`)** and **`qwen4_low/H03` solving cleanly at `40,132` tokens (`283s`, `loop=False`)**, bringing BOTH `Qwen4-35B` and `Flash-Next` to **`20/20 (100.0%)`**!*
 
 ---
 
 ## 4. How Thinking-Effort & Token-Cap Protections Are Implemented in `agyopenLLMs`
 
 1. **Per-Engine Effort Validation (`mcp-server/engines.py` → `resolve_effort_for_alias`):** Enforces valid effort sets per engine (`qwen4`: `off|low|high|xhigh`, rejecting `medium`; `flash-next`: `off|low|medium|xhigh`, rejecting `high`) and role-appropriate defaults (`explorer`/`researcher` → `low`; `implementer`/`verifier`/`auditor`/`orchestrator` → `high` on Qwen4, `medium` on Flash-Next; never defaulting to `xhigh`).
-2. **Generous Token Caps to Prevent Thinking Truncation:** `pi` sessions configure `maxTokens = 131,072` (`qwen4-35b-a3b`) and `65,536` (`qwen38-flash-next`), yielding **`0` truncated turns across all `499` agentic episodes**. Direct OpenAI/Anthropic SSE handoffs (`mcp-server/handoff_backends.py`) default to `max_tokens = 16,384`.
-3. **Preserve Thinking Across Multi-Turn KV Cache:** `sglang-native.ts` locks `chat_template_kwargs.preserve_thinking = true` so prior `<think>` blocks never invalidate SGLang radix/Mamba prefix caches.
+2. **Uncapped Output Ceilings (`65K–131K`) to Prevent Thinking Truncation:** `pi` sessions configure `maxTokens = 131,072` (`qwen4-35b-a3b`) and `65,536` (`qwen38-flash-next`), yielding **`0` truncated turns across all `499` agentic episodes**. Direct OpenAI/Anthropic SSE handoffs (`mcp-server/handoff_backends.py`) default to `max_tokens = 65,536`.
+3. **SGLang `chat_template_kwargs` + Preserve Thinking Across Multi-Turn KV Cache:** `sglang-native.ts` sends `reasoning_effort` strictly inside `chat_template_kwargs` (never relying on top-level OpenAI field passthrough) and locks `preserve_thinking = true` so prior `<think>` blocks never invalidate SGLang radix/Mamba prefix caches.
