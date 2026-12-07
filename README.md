@@ -103,10 +103,32 @@ Full methodology, per-task deterministic oracle tables, and statistical CIs: **[
    - **`mode="orchestrate"` (Recursive Multi-Wave Agent):** One agent decomposes a complex objective, spawns waves of focused `mode="single"` workers across all healthy GPU cards via native `local_fleet_*` tools or `local-subagent-ctl`, waits and inspects child receipts, sends KV-cached follow-ups (`send`), spawns repair/verification waves, and **keeps going across turns** until every task passes verification.
    - **Hard Safety Guardrails:** `depth <= max_depth` (default `2`, ceiling `3`), `max_children` per orchestrator (default `16`), `max_waves`, and **cascading subtree cancellation** (`local_subagent_cancel(..., cascade=True)`).
 
-3. **Native MCP Tools (`19` total) + Portable CLI (`mcp-server/bin/local-subagent-ctl`) + `pi` Bridge (`pi-extension/local-fleet-bridge.ts`) + Live Streaming UI (`viewer-server/`, `mcp-app-ui/`, `electron-app/`):**
-   - Core & telemetry: `local_models`, `local_cascade_route`, `local_agent_run`, `local_agent_fanout`
-   - Multi-card async orchestration: **`local_swarm_orchestrate`**, **`local_subagent_tree`**, `local_subagent_spawn`, `local_subagent_fanout` (`concurrency=0` auto-scales to total healthy card headroom, up to 64 tasks / 48 concurrent), `local_subagent_status`, `local_subagent_wait`, `local_subagent_result`, `local_subagent_send`, `local_subagent_cancel` (`cascade=True`)
-   - App workspace & live streaming tools: `local_swarm_threads`, `local_swarm_thread_detail`, `local_swarm_outputs`, `local_swarm_stream_to_agy`, `local_swarm_gestalt`, `local_swarm_gestalt_update`
+3. **Universal Any-CLI Support, Live Roll-Up & Standalone Browser/Electron Deck (`viewer-server/`, `mcp-app-ui/`, `electron-app/`, `mcp-server/bin/local-subagent-ctl`):**
+   - **MCP Tools (`20` total):** Includes `local_swarm_lanes_rollup` (`source="all|agy|claude|codex|gemini|mcp|pi"`), `local_swarm_threads`, and `local_swarm_thread_detail` (with unified `lane_rollup`) callable from **any** MCP-compatible CLI (Claude Code, Codex CLI, Gemini CLI, OpenCode, Cursor, AGY App).
+   - **All-Lanes Executive Roll-Up & Unified Per-Lane Stream (`🌐 All Lanes Roll-Up` / `⚡ Lane Stream`):** Aggregates Coordinator + all Subagents (`d=1`/`d=2`) + local workers + Swarm Board posts into one filterable chronological/newest-first stream — in **AGY App**, **any Web Browser (`http://127.0.0.1:8791/app`)**, **Electron Desktop (`electron-app/`)**, or **any terminal (`local-subagent-ctl lanes` / `stream --follow`)**.
+   - **1-Line Multi-CLI Setup (`local-subagent-ctl setup-cli`):** Prints or safely configures (with `.bak` backups on `--apply`) Claude Code, Codex CLI, Gemini CLI, AGY App, Cursor, OpenCode, and Pi.
+
+## Universal Any-CLI Workflow (Claude Code, Codex, Gemini CLI, Pi, OpenCode, Cursor, Terminal & Browser)
+
+### Setup Any CLI (`--apply` to write with `.bak` backups; omit for dry-run)
+```bash
+# Preview configs for all supported CLIs
+./mcp-server/bin/local-subagent-ctl setup-cli all
+
+# Or apply cleanly for a specific CLI (Claude Code / Codex CLI / Gemini CLI / Cursor / OpenCode / AGY)
+./mcp-server/bin/local-subagent-ctl setup-cli claude --apply
+./mcp-server/bin/local-subagent-ctl setup-cli codex --apply
+```
+
+| Surface / CLI | Connect MCP / Extension | Executive Roll-Up & Unified Stream |
+|---|---|---|
+| **Any Web Browser** | Start `./viewer-server/local-swarm-ui serve --port 8791` | Open **`http://127.0.0.1:8791/app`** (full interactive Command Deck, no AGY App required) |
+| **Any Terminal / SSH** | `local-subagent-ctl` on `PATH` | `local-subagent-ctl lanes` · `local-subagent-ctl stream <lane_id> --follow` |
+| **Claude Code** | `local-subagent-ctl setup-cli claude --apply` | Auto-discovers `~/.claude/projects/*.jsonl` + MCP `local_swarm_lanes_rollup` |
+| **Codex CLI** | `local-subagent-ctl setup-cli codex --apply` | Auto-discovers `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` + MCP `local_swarm_lanes_rollup` |
+| **Gemini CLI / OpenCode / Cursor** | `setup-cli gemini\|opencode\|cursor --apply` | Full MCP toolset (`local_swarm_orchestrate`, `local_subagent_spawn`, `local_swarm_lanes_rollup`) |
+| **Pi Agent (`pi`)** | `pi -e ./pi-extension/local-fleet-bridge.ts` | Native `local_fleet_*` tools + auto-parent detection via `PI_SWARM_PARENT_LANE` |
+| **Electron Desktop** | `cd electron-app && npm install && npm start` | Multi-pane Split-2 / Deck-4 + All-Lanes Roll-Up + External Handoffs |
 
 ## Quick Start
 
@@ -153,7 +175,7 @@ Load `pi-extension/local-fleet-bridge.ts` in `pi` (`-e ./pi-extension/local-flee
 
 ### 5. Run Verification Tests
 ```bash
-pytest -q tests/test_multicard_orchestration.py
+pytest -q tests/
 ```
 
 ### 6. Build MCP App UI & Electron Command Deck

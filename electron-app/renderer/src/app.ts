@@ -210,6 +210,7 @@ interface ThreadDetail {
   swarm_board_total?: number;
   agy_subagents?: AgySubagentSummary[];
   local_workers?: LocalWorkerSummary[];
+  lane_rollup?: any;
   raw_log_tail?: string;
   child_jobs?: ChildJobSummary[];
   meta?: Record<string, unknown>;
@@ -278,8 +279,8 @@ declare global {
 }
 
 type LayoutMode = "single" | "split2" | "deck4" | "fleet";
-type PaneSelection = "consolidated" | "new_chat" | "thread";
-type DetailViewMode = "unified" | "consolidated" | "swarm_board" | "trace";
+type PaneSelection = "lanes_rollup" | "consolidated" | "new_chat" | "thread";
+type DetailViewMode = "lane_stream" | "unified" | "consolidated" | "swarm_board" | "trace";
 type SidebarFilter = "all" | "active" | "swarms" | "local" | "handoff";
 type ComposerBackend = "pi" | "omp" | "agy-sdk" | "codex" | "grok" | "custom-api";
 
@@ -519,7 +520,7 @@ let handoffsCollapsed = false;
 
 const panes: DeckPane[] = [0, 1, 2, 3].map((slot) => ({
   slot,
-  selection: slot === 0 ? "consolidated" : "new_chat",
+  selection: slot === 0 ? "lanes_rollup" : "new_chat",
   source: "",
   threadId: "",
   detailViewMode: "unified",
@@ -535,6 +536,8 @@ const userCollapsedAgy = new Set<string>();
 const expandedOlderSubagents = new Set<string>();
 const expandedCollapseIds = new Set<string>();
 
+let allLanesRollup: any = null;
+let allLanesFilter = "all";
 let threadsList: ThreadSummary[] = [];
 let agyLanes: AgyLaneSummary[] = [];
 let consolidatedOutputs: OutputEntry[] = [];
@@ -671,6 +674,27 @@ async function loadThreads(): Promise<void> {
   }
 }
 
+async function loadAllLanesRollup(): Promise<void> {
+  try {
+    const res = await window.swarmDesktop.callTool("local_swarm_lanes_rollup", { limit: 25, source: "all" });
+    const sc = res?.structuredContent;
+    if (sc && Array.isArray(sc.lanes)) {
+      allLanesRollup = sc;
+      return;
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const r = await window.swarmDesktop.httpGet("/api/lanes-rollup?limit=25&source=all");
+    if (r?.ok && r.data && Array.isArray(r.data.lanes)) {
+      allLanesRollup = r.data;
+    }
+  } catch {
+    // ignore
+  }
+}
+
 async function loadConsolidatedOutputs(): Promise<void> {
   try {
     const res = await window.swarmDesktop.callTool("local_swarm_outputs", { lane: "all", limit: 100 });
@@ -749,9 +773,12 @@ function openInPane(paneIdx: number, source: string, threadId: string, viewMode?
   pane.swarmRosterFilter = "all";
   if (viewMode) {
     pane.detailViewMode = viewMode;
-  } else if (pane.detailViewMode === "swarm_board" && source !== "agy") {
-    pane.detailViewMode = "unified";
-  } else if (!viewMode && source === "agy" && pane.detailViewMode === "swarm_board") {
+  } else if (source === "agy" || source === "claude" || source === "codex" || source === "gemini" || source === "mcp") {
+    const hasKids = source === "agy"
+      ? ((agyLanes.find((a) => a.id === threadId)?.agy_subagents_total || 0) > 0 || threadsList.some((t) => t.agy_lane_id === threadId))
+      : threadsList.some((t) => t.agy_lane_id === threadId || t.parent_conv_id === threadId || t.parent_job_id === threadId);
+    pane.detailViewMode = hasKids ? "lane_stream" : "unified";
+  } else {
     pane.detailViewMode = "unified";
   }
   pane.stickToBottom = true;
@@ -1354,6 +1381,10 @@ function renderSidebar(): void {
       ? `<div class="empty-state">No matching lanes. Click <strong>+ New Chat</strong> or switch filter!</div>`
       : `${agyTreeHtml}${standaloneHtml}${handoffsHtml}`;
 
+  const pinnedLr = document.getElementById("btn-lanes-rollup-pinned");
+  if (pinnedLr) {
+    pinnedLr.classList.toggle("is-active", layoutMode !== "fleet" && focused.selection === "lanes_rollup");
+  }
   const pinned = document.getElementById("btn-consolidated-pinned");
   if (pinned) {
     pinned.classList.toggle("is-active", layoutMode !== "fleet" && focused.selection === "consolidated");
@@ -1554,6 +1585,75 @@ function scrollPaneToBottom(paneIdx: number, smooth = false): void {
   if (pill) pill.style.display = "none";
 }
 
+
+function renderElectronAllLanesRollup(): string {
+  const data = allLanesRollup;
+  if (!data || !Array.isArray(data.lanes) || data.lanes.length === 0) {
+    return `<div class="empty-state">Gathering live roll-up across AGY, Claude Code, Codex CLI, and MCP swarms…</div>`;
+  }
+  const lanes = data.lanes.filter((ln: any) => {
+    if (allLanesFilter === "active") return ln.coord_active || (ln.counts?.active || 0) > 0;
+    if (allLanesFilter === "errors") return (ln.counts?.error || 0) > 0;
+    if (allLanesFilter === "agy") return ln.source === "agy";
+    if (allLanesFilter === "claude") return ln.source === "claude";
+    if (allLanesFilter === "codex") return ln.source === "codex";
+    if (allLanesFilter === "local") return ln.source === "mcp" || ln.source === "pi" || ln.source === "gemini";
+    return true;
+  });
+  const filterBar = `
+    <div class="lr-topbar">
+      <div class="lr-kpi-row">
+        <span class="lr-kpi"><strong>${data.lane_count}</strong> Lanes</span>
+        <span class="lr-kpi"><strong>${data.total_agents}</strong> Agents</span>
+        <span class="lr-kpi is-green"><strong>${data.total_active}</strong> Active</span>
+        ${data.total_local_tok_s > 0 ? `<span class="lr-kpi is-cyan"><strong>⚡ ${Number(data.total_local_tok_s).toFixed(0)}</strong> t/s</span>` : ""}
+      </div>
+      <div class="view-pills">
+        ${["all", "active", "errors", "agy", "claude", "codex", "local"].map((f) => `<button type="button" class="view-pill ${allLanesFilter === f ? "is-active" : ""}" data-all-lanes-filter="${f}">${f}</button>`).join("")}
+      </div>
+    </div>`;
+  const cards = lanes.map((ln: any) => {
+    const c = ln.counts || {};
+    const badge = ln.cli_badge || String(ln.source || "").toUpperCase();
+    const subs = [...(ln.active_agents || []).slice(0, 5), ...(ln.recent_agents || []).slice(0, 3)];
+    return `
+      <div class="lr-lane-card ${c.active > 0 || ln.coord_active ? "is-live" : ""}">
+        <div class="lr-lane-head">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;flex:1">
+            ${threadStatusPill(ln.status)}
+            <span class="lr-cli-badge">${esc(badge)}</span>
+            <button type="button" class="lr-lane-title-btn" data-open-lane-stream="${esc(ln.lane_id)}" data-open-lane-src="${esc(ln.source || "agy")}">${esc(ln.title)}</button>
+            ${ln.model ? `<span class="chip chip-model">${esc(shortModelName(ln.model))}</span>` : ""}
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" data-open-lane-stream="${esc(ln.lane_id)}" data-open-lane-src="${esc(ln.source || "agy")}">⚡ Lane Stream (${c.total_agents || 1})</button>
+        </div>
+        ${ln.coord_headline ? `<div class="lr-coord-line"><span class="chip">Coordinator</span><span class="lr-coord-hl">${esc(ln.coord_headline)}</span></div>` : ""}
+        ${subs.length > 0 ? `<div class="lr-agent-list">${subs.map((a: any) => `<div class="lr-agent-row"><span class="lr-agent-title">${esc(a.title)}</span><span class="chip chip-model">${esc(shortModelName(a.model || ""))}</span><span class="lr-agent-hl">${esc(a.latest_headline || a.status)}</span></div>`).join("")}</div>` : ""}
+      </div>`;
+  }).join("");
+  return `${filterBar}<div class="lr-lanes-grid">${cards}</div>`;
+}
+
+function renderElectronLaneStream(pane: DeckPane, msgs: ThreadMessage[], swarmPosts: SwarmBoardPost[], localWorkers: LocalWorkerSummary[]): string {
+  const lr = pane.detail?.lane_rollup;
+  const th = pane.detail?.thread;
+  const agents = lr?.agents || [];
+  const subEvents = lr?.subagent_events || [];
+  const events: Array<{ mtime: number; tag: string; agent: string; model: string; text: string }> = [];
+  msgs.forEach((m) => {
+    if (m.role === "assistant" && (m.text || "").trim()) {
+      events.push({ mtime: m.mtime || parseIsoSec(m.ts) || 0, tag: "d0·COORD", agent: th?.title || "Coordinator", model: m.model || th?.model || "", text: m.text });
+    }
+  });
+  subEvents.forEach((se: any) => events.push({ mtime: se.mtime || parseIsoSec(se.ts) || 0, tag: "d1·SUB", agent: se.agent_title || "Subagent", model: se.model || "", text: se.text || se.headline || "" }));
+  localWorkers.forEach((w) => events.push({ mtime: w.mtime || 0, tag: `d1·${(w.source || "MCP").toUpperCase()}`, agent: w.title || w.id, model: w.model || "", text: w.latest_output || w.role || "" }));
+  swarmPosts.forEach((p) => events.push({ mtime: p.mtime || 0, tag: `BOARD #${p.seq}`, agent: `@${p.agent}`, model: p.model || "", text: p.text || "" }));
+  events.sort((a, b) => b.mtime - a.mtime);
+  const kpi = `<div class="lr-summary-box"><div class="lr-kpi-row"><span class="lr-kpi"><strong>${lr?.total_agents ?? 1}</strong> Agents</span><span class="lr-kpi is-green"><strong>${lr?.active_count ?? 0}</strong> Active</span><span class="lr-kpi"><strong>${agents.length}</strong> Children</span></div></div>`;
+  const list = events.slice(0, 120).map((ev) => `<div class="lr-ev-card"><div class="lr-ev-head"><span class="chip mono">${esc(ev.tag)}</span><strong>${esc(ev.agent)}</strong>${ev.model ? `<span class="chip chip-model">${esc(shortModelName(ev.model))}</span>` : ""}</div><div class="lr-ev-body">${renderMarkdownSafe(ev.text.slice(0, 900))}</div></div>`).join("");
+  return `${kpi}<div class="lr-stream-list">${list || '<div class="empty-state">No events yet.</div>'}</div>`;
+}
+
 function renderDeckPaneHtml(pane: DeckPane): string {
   const isFocused = pane.slot === focusedPaneIdx;
   const th = pane.detail?.thread || threadsList.find((t) => t.id === pane.threadId);
@@ -1590,6 +1690,7 @@ function renderDeckPaneHtml(pane: DeckPane): string {
   const viewPills =
     pane.selection === "thread"
       ? `<div class="view-pills">
+          <button type="button" class="view-pill ${pane.detailViewMode === "lane_stream" ? "is-active" : ""}" data-pane-view="lane_stream" data-pane-slot="${pane.slot}">⚡ Lane Stream</button>
           <button type="button" class="view-pill ${pane.detailViewMode === "unified" ? "is-active" : ""}" data-pane-view="unified" data-pane-slot="${pane.slot}">Unified</button>
           <button type="button" class="view-pill ${pane.detailViewMode === "consolidated" ? "is-active" : ""}" data-pane-view="consolidated" data-pane-slot="${pane.slot}">Consolidated</button>
           ${pane.source === "agy" ? `<button type="button" class="view-pill ${pane.detailViewMode === "swarm_board" ? "is-active" : ""}" data-pane-view="swarm_board" data-pane-slot="${pane.slot}">Swarm Board</button>` : ""}
@@ -1610,7 +1711,9 @@ function renderDeckPaneHtml(pane: DeckPane): string {
 
   // Stream body HTML
   let streamHtml = "";
-  if (pane.selection === "consolidated") {
+  if (pane.selection === "lanes_rollup") {
+    streamHtml = renderElectronAllLanesRollup();
+  } else if (pane.selection === "consolidated") {
     const ordered = [...consolidatedOutputs].reverse();
     streamHtml =
       ordered.length === 0
@@ -1655,6 +1758,8 @@ function renderDeckPaneHtml(pane: DeckPane): string {
 
     if (!pane.detail || pane.detail.id !== pane.threadId) {
       streamHtml = liveDelta ? renderLiveStreamingBubble(pane, liveDelta, true) : `<div class="empty-state">Loading thread turns…</div>`;
+    } else if (pane.detailViewMode === "lane_stream") {
+      streamHtml = renderElectronLaneStream(pane, msgs, swarmPosts, localWorkers);
     } else if (pane.detailViewMode === "swarm_board" && pane.source === "agy") {
       const agents = new Map<string, number>();
       for (const p of swarmPosts) agents.set(p.agent, (agents.get(p.agent) || 0) + 1);
@@ -2210,7 +2315,11 @@ function renderAll(): void {
               <input type="text" id="sb-search-input" class="sb-search" placeholder="Filter AGY, workers, handoffs… (/)" value="${esc(searchQuery)}" />
             </div>
             <div class="sb-pinned">
-              <button type="button" class="pinned-item is-active" id="btn-consolidated-pinned">
+              <button type="button" class="pinned-item is-active" id="btn-lanes-rollup-pinned">
+                <span>🌐 All Lanes Roll-Up</span>
+                <span class="chip">All CLIs</span>
+              </button>
+              <button type="button" class="pinned-item" id="btn-consolidated-pinned">
                 <span>★ All Consolidated Outputs</span>
                 <span class="chip">All</span>
               </button>
@@ -2449,6 +2558,21 @@ function bindGlobalEvents(): void {
       return;
     }
 
+    const allLanesFilt = t.closest("[data-all-lanes-filter]") as HTMLElement | null;
+    if (allLanesFilt) {
+      allLanesFilter = allLanesFilt.getAttribute("data-all-lanes-filter") || "all";
+      renderDeckGrid();
+      return;
+    }
+
+    const openLrBtn = t.closest("[data-open-lane-stream]") as HTMLElement | null;
+    if (openLrBtn) {
+      const lid = openLrBtn.getAttribute("data-open-lane-stream") || "";
+      const lsrc = openLrBtn.getAttribute("data-open-lane-src") || "agy";
+      if (lid) openInPane(focusedPaneIdx, lsrc, lid, "lane_stream");
+      return;
+    }
+
     const jumpBtn = t.closest("[data-jump-id]") as HTMLElement | null;
     if (jumpBtn) {
       openInPane(focusedPaneIdx, jumpBtn.getAttribute("data-jump-src") || "mcp", jumpBtn.getAttribute("data-jump-id") || "", "unified");
@@ -2565,6 +2689,12 @@ function bindGlobalEvents(): void {
         composerMode = "new_chat";
         renderAll();
         (document.getElementById("composer-ta") as HTMLTextAreaElement | null)?.focus();
+        break;
+      case "btn-lanes-rollup-pinned":
+        if (layoutMode === "fleet") layoutMode = "single";
+        panes[focusedPaneIdx].selection = "lanes_rollup";
+        renderAll();
+        void loadAllLanesRollup().then(() => renderDeckGrid());
         break;
       case "btn-consolidated-pinned":
         if (layoutMode === "fleet") layoutMode = "single";
@@ -2799,6 +2929,9 @@ async function runPollTick(): Promise<void> {
     for (let i = 0; i < vis; i++) {
       if (panes[i].selection === "thread") jobs.push(loadPaneDetail(i));
     }
+    if (panes.slice(0, vis).some((p) => p.selection === "lanes_rollup")) {
+      jobs.push(loadAllLanesRollup());
+    }
     if (panes.slice(0, vis).some((p) => p.selection === "consolidated")) {
       jobs.push(loadConsolidatedOutputs());
     }
@@ -2845,7 +2978,7 @@ async function boot(): Promise<void> {
     }
   });
 
-  await Promise.all([loadThreads(), loadConsolidatedOutputs(), refreshFleet()]);
+  await Promise.all([loadThreads(), loadAllLanesRollup(), loadConsolidatedOutputs(), refreshFleet()]);
   renderAll();
 
   if (pollTimer !== null) window.clearInterval(pollTimer);

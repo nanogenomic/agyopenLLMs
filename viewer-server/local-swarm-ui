@@ -68,7 +68,10 @@ MCP_SPECS_DIR = MCP_STATE_DIR / "specs"
 HANDOFF_ACTIVE_PATH = Path(os.environ.get("AGY_HANDOFF_ACTIVE_PATH", str(Path.home() / ".local" / "state" / "agy-app-handoff" / "active.json")))
 AGY_BRAIN_DIR = Path(os.environ.get("AGY_BRAIN_DIR", str(Path.home() / ".gemini" / "antigravity" / "brain")))
 AGY_SUMMARIES_DB = Path(os.environ.get("AGY_SUMMARIES_DB", str(Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db")))
-VALID_THREAD_SOURCES = ("mcp", "omp", "pi", "tmux", "agy")
+CLAUDE_PROJECTS_DIR = Path(os.environ.get("CLAUDE_PROJECTS_DIR", str(Path.home() / ".claude" / "projects")))
+CODEX_SESSIONS_DIR = Path(os.environ.get("CODEX_SESSIONS_DIR", str(Path.home() / ".codex" / "sessions")))
+GEMINI_CLI_TMP_DIR = Path(os.environ.get("GEMINI_CLI_TMP_DIR", str(Path.home() / ".gemini" / "tmp")))
+VALID_THREAD_SOURCES = ("mcp", "omp", "pi", "tmux", "agy", "claude", "codex", "gemini")
 SAFE_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,200}$")
 LOCAL_TMUX_SESSION_PREFIXES = ("omp", "Bio-Flash-Next-Architect", "hermes-", "orx-", "pi-", "claude-local", "robot-mail")
 THREAD_BINDINGS_DIR = Path(
@@ -3182,6 +3185,670 @@ def _collect_pi_threads(limit: int, tmux_sessions: list[dict[str, Any]], handoff
     return items
 
 
+def _read_head_and_tail_lines(path: Path, head_bytes: int = 24 * 1024, tail_bytes: int = 96 * 1024) -> list[str]:
+    try:
+        st = path.stat()
+        fsize = int(st.st_size)
+    except Exception:
+        return []
+    try:
+        with path.open("rb") as f:
+            if fsize <= head_bytes + tail_bytes:
+                return f.read().decode("utf-8", "replace").splitlines()
+            head_txt = f.read(head_bytes).decode("utf-8", "replace")
+            head_lines = head_txt.splitlines()
+            if len(head_lines) > 1:
+                head_lines = head_lines[:-1]
+            f.seek(max(0, fsize - tail_bytes))
+            tail_lines = f.read().decode("utf-8", "replace").splitlines()[1:]
+            return head_lines + tail_lines
+    except Exception:
+        return []
+
+
+def _extract_text_blocks(content: Any) -> tuple[str, str, list[dict[str, Any]]]:
+    """Extract (visible_text, thinking_text, tool_calls) from Claude/Codex/Gemini content structures."""
+    if isinstance(content, str):
+        return redact_secrets(content).strip(), "", []
+    texts: list[str] = []
+    thinks: list[str] = []
+    tcalls: list[dict[str, Any]] = []
+    if isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, str):
+                if blk.strip():
+                    texts.append(redact_secrets(blk).strip())
+                continue
+            if not isinstance(blk, dict):
+                continue
+            bt = str(blk.get("type") or "").lower()
+            if bt in ("text", "input_text", "output_text", "summary_text"):
+                val = blk.get("text") or blk.get("content") or ""
+                if val:
+                    texts.append(redact_secrets(str(val)).strip())
+            elif bt == "thinking":
+                val = blk.get("thinking") or blk.get("text") or ""
+                if val:
+                    thinks.append(redact_secrets(str(val)).strip())
+            elif bt in ("tool_use", "function_call"):
+                nm = str(blk.get("name") or "tool")
+                inp = blk.get("input") or blk.get("arguments") or ""
+                if not isinstance(inp, str):
+                    try:
+                        inp = json.dumps(inp, separators=(",", ":"))
+                    except Exception:
+                        inp = str(inp)
+                inp = redact_secrets(inp)
+                tcalls.append({"name": nm, "args": inp[:220], "args_full": inp[:3000]})
+            elif bt == "tool_result":
+                c = blk.get("content") or blk.get("output") or ""
+                if isinstance(c, list):
+                    c = "\n".join(str(x.get("text") or x) if isinstance(x, dict) else str(x) for x in c)
+                if c:
+                    texts.append(redact_secrets(str(c)).strip()[:1200])
+    return "\n".join(x for x in texts if x).strip(), "\n".join(x for x in thinks if x).strip(), tcalls
+
+
+_CLI_SUMMARY_CACHE: dict[tuple[str, str], tuple[float, int, dict[str, Any]]] = {}
+
+
+def _is_scratch_cli_path(p: Path) -> bool:
+    parts = [x.lower() for x in p.parts[-2:]]
+    return any(tok in nm for nm in parts for tok in ("-dev-shm-", "midturn-", "midturn_", "smoke_test")) or (
+        len(p.parts) >= 2 and p.parent.name.lower() == "-tmp"
+    )
+
+
+def _summarize_claude_file(p: Path) -> dict[str, Any] | None:
+    try:
+        st = p.stat()
+        mtime, fsize = float(st.st_mtime), int(st.st_size)
+    except Exception:
+        return None
+    if fsize < 400 or _is_scratch_cli_path(p):
+        return None
+    ck = ("claude", str(p))
+    hit = _CLI_SUMMARY_CACHE.get(ck)
+    if hit and hit[0] == mtime and hit[1] == fsize:
+        return dict(hit[2])
+
+    lines = _read_head_and_tail_lines(p, 20 * 1024, 96 * 1024)
+    sid = p.stem
+    cwd = ""
+    title = ""
+    last_prompt = ""
+    model = ""
+    latest_text = ""
+    latest_hl = ""
+    active_tool = ""
+    turn_count = 0
+    tool_count = 0
+    has_err = False
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("sessionId"):
+            sid = str(obj["sessionId"]).strip() or sid
+        if obj.get("cwd") and not cwd:
+            cwd = str(obj["cwd"]).strip()
+        rt = str(obj.get("type") or "").lower()
+        if rt == "custom-title" and obj.get("customTitle"):
+            title = redact_secrets(str(obj["customTitle"]).strip())
+        elif rt == "agent-name" and obj.get("agentName") and not title:
+            title = redact_secrets(str(obj["agentName"]).strip())
+        elif rt == "last-prompt" and obj.get("lastPrompt"):
+            last_prompt = redact_secrets(str(obj["lastPrompt"]).strip())
+        elif rt == "user":
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            utxt, _, _ = _extract_text_blocks(msg.get("content"))
+            if utxt and not title and not utxt.startswith("<") and not utxt.startswith("This session is being continued"):
+                title = utxt.splitlines()[0][:80].strip()
+        elif rt == "assistant":
+            turn_count += 1
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            if msg.get("model"):
+                mval = str(msg["model"]).strip()
+                if mval and mval != "<synthetic>":
+                    model = mval
+            atxt, _, tcalls = _extract_text_blocks(msg.get("content"))
+            if tcalls:
+                tool_count += len(tcalls)
+                active_tool = ", ".join(tc["name"] for tc in tcalls[:3])
+            elif atxt:
+                active_tool = ""
+            if atxt:
+                latest_text = atxt[:2400]
+                latest_hl = _extract_clean_headline(atxt)
+            has_err = bool(obj.get("isApiErrorMessage"))
+        elif rt == "system" and str(obj.get("subtype") or "") == "api_error":
+            has_err = True
+
+    if not title:
+        title = last_prompt.splitlines()[0][:80].strip() if last_prompt else (Path(cwd).name if cwd else sid[:16])
+    out = {
+        "session_id": sid,
+        "cwd": cwd,
+        "title": redact_secrets(title) or sid[:16],
+        "model": redact_secrets(model),
+        "prompt_preview": (last_prompt or title)[:240],
+        "latest_headline": latest_hl or (f"Running tool: {active_tool}" if active_tool else ""),
+        "latest_output": latest_text,
+        "active_tool": active_tool,
+        "has_error": has_err,
+        "turn_count": turn_count,
+        "tool_calls_count": tool_count,
+        "mtime": mtime,
+    }
+    if len(_CLI_SUMMARY_CACHE) > 256:
+        _CLI_SUMMARY_CACHE.clear()
+    _CLI_SUMMARY_CACHE[ck] = (mtime, fsize, out)
+    return dict(out)
+
+
+def _collect_claude_threads(limit: int, handoffs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    if not CLAUDE_PROJECTS_DIR.is_dir():
+        return []
+    candidates: list[tuple[float, Path]] = []
+    try:
+        proj_dirs = sorted(
+            [d for d in CLAUDE_PROJECTS_DIR.iterdir() if d.is_dir() and not _is_scratch_cli_path(d)],
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )[:48]
+    except Exception:
+        return []
+    for d in proj_dirs:
+        try:
+            for p in d.glob("*.jsonl"):
+                st = p.stat()
+                if st.st_size >= 400:
+                    candidates.append((float(st.st_mtime), p))
+        except Exception:
+            continue
+    candidates.sort(key=lambda t: t[0], reverse=True)
+    now = time.time()
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for _, p in candidates[: max(limit * 2, 48)]:
+        summ = _summarize_claude_file(p)
+        if not summ:
+            continue
+        tid = str(summ.get("session_id") or p.stem)
+        if not _is_safe_thread_id(tid) or tid in seen:
+            continue
+        seen.add(tid)
+        mtime = float(summ["mtime"])
+        is_live = (now - mtime) <= 90.0
+        cwd = str(summ.get("cwd") or "")
+        items.append({
+            "id": tid,
+            "source": "claude",
+            "title": summ["title"],
+            "status": "active" if is_live else ("error" if summ.get("has_error") else "idle"),
+            "pid_alive": is_live,
+            "role": "claude-code",
+            "backend": "claude-code",
+            "model": summ.get("model") or "",
+            "effort": "",
+            "tok_s": None,
+            "batch_id": None,
+            "parent_job_id": None,
+            "elapsed_s": round(max(0.0, now - mtime), 1) if is_live else None,
+            "turn_count": int(summ.get("turn_count") or 0),
+            "tool_calls_count": int(summ.get("tool_calls_count") or 0),
+            "prompt_preview": summ.get("prompt_preview") or "",
+            "latest_headline": summ.get("latest_headline") or "",
+            "latest_output": summ.get("latest_output") or "",
+            "active_tool": summ.get("active_tool") or "",
+            "cwd": cwd,
+            "project_slug": p.parent.name,
+            "mtime": mtime,
+            "updated_utc": _epoch_to_iso(mtime),
+            "session_file": str(p),
+            "log_file": None,
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _find_recent_codex_files(max_files: int = 80) -> list[tuple[float, Path]]:
+    """Fast reverse-chronological date-tree walk for ~/.codex/sessions/YYYY/MM/DD/*.jsonl."""
+    if not CODEX_SESSIONS_DIR.is_dir():
+        return []
+    found: list[tuple[float, Path]] = []
+    try:
+        years = sorted([d for d in CODEX_SESSIONS_DIR.iterdir() if d.is_dir()], key=lambda x: x.name, reverse=True)
+    except Exception:
+        return []
+    for yd in years:
+        try:
+            months = sorted([d for d in yd.iterdir() if d.is_dir()], key=lambda x: x.name, reverse=True)
+        except Exception:
+            continue
+        for md in months:
+            try:
+                days = sorted([d for d in md.iterdir() if d.is_dir()], key=lambda x: x.name, reverse=True)
+            except Exception:
+                continue
+            for dd in days:
+                day_files: list[tuple[float, Path]] = []
+                try:
+                    for p in dd.glob("*.jsonl"):
+                        st = p.stat()
+                        if st.st_size >= 400 and not _is_scratch_cli_path(p):
+                            day_files.append((float(st.st_mtime), p))
+                except Exception:
+                    continue
+                day_files.sort(key=lambda t: t[0], reverse=True)
+                found.extend(day_files)
+                if len(found) >= max_files:
+                    found.sort(key=lambda t: t[0], reverse=True)
+                    return found[:max_files]
+    found.sort(key=lambda t: t[0], reverse=True)
+    return found[:max_files]
+
+
+def _summarize_codex_file(p: Path) -> dict[str, Any] | None:
+    try:
+        st = p.stat()
+        mtime, fsize = float(st.st_mtime), int(st.st_size)
+    except Exception:
+        return None
+    if fsize < 400 or _is_scratch_cli_path(p):
+        return None
+    ck = ("codex", str(p))
+    hit = _CLI_SUMMARY_CACHE.get(ck)
+    if hit and hit[0] == mtime and hit[1] == fsize:
+        return dict(hit[2])
+
+    lines = _read_head_and_tail_lines(p, 128 * 1024, 96 * 1024)
+    sid = p.stem
+    cwd = ""
+    title = ""
+    model = ""
+    latest_text = ""
+    latest_hl = ""
+    active_tool = ""
+    turn_count = 0
+    tool_count = 0
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        et = str(obj.get("type") or "")
+        pay = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        if et == "session_meta":
+            sid = str(pay.get("id") or pay.get("session_id") or sid).strip() or sid
+            if pay.get("cwd") and not cwd:
+                cwd = str(pay["cwd"]).strip()
+        elif et == "turn_context":
+            if pay.get("model"):
+                model = str(pay["model"]).strip()
+            if pay.get("cwd") and not cwd:
+                cwd = str(pay["cwd"]).strip()
+        elif et == "token_usage_record" and pay.get("model"):
+            model = str(pay["model"]).strip()
+        elif et == "event_msg" and pay.get("type") == "user_message":
+            msg_s = redact_secrets(str(pay.get("message") or "")).strip()
+            if msg_s and not title:
+                title = msg_s.splitlines()[0][:80].strip()
+        elif et == "response_item":
+            pt = str(pay.get("type") or "")
+            if pt == "message":
+                role = str(pay.get("role") or "")
+                txt, _, _ = _extract_text_blocks(pay.get("content"))
+                if role == "user" and txt and not title and not txt.startswith("# AGENTS.md") and "<INSTRUCTIONS>" not in txt[:80]:
+                    title = txt.splitlines()[0][:80].strip()
+                elif role == "assistant" and txt:
+                    turn_count += 1
+                    latest_text = txt[:2400]
+                    latest_hl = _extract_clean_headline(txt)
+                    active_tool = ""
+            elif pt in ("custom_tool_call", "function_call"):
+                tool_count += 1
+                nm = str(pay.get("name") or "tool")
+                active_tool = nm
+    if not title:
+        title = Path(cwd).name if cwd else sid[:24]
+    out = {
+        "session_id": sid,
+        "cwd": cwd,
+        "title": redact_secrets(title) or sid[:24],
+        "model": redact_secrets(model),
+        "prompt_preview": title[:240],
+        "latest_headline": latest_hl or (f"Running tool: {active_tool}" if active_tool else ""),
+        "latest_output": latest_text,
+        "active_tool": active_tool,
+        "turn_count": turn_count,
+        "tool_calls_count": tool_count,
+        "mtime": mtime,
+    }
+    if len(_CLI_SUMMARY_CACHE) > 256:
+        _CLI_SUMMARY_CACHE.clear()
+    _CLI_SUMMARY_CACHE[ck] = (mtime, fsize, out)
+    return dict(out)
+
+
+def _collect_codex_threads(limit: int, handoffs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    files = _find_recent_codex_files(max_files=max(limit * 2, 60))
+    if not files:
+        return []
+    now = time.time()
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for _, p in files:
+        summ = _summarize_codex_file(p)
+        if not summ:
+            continue
+        tid = str(summ.get("session_id") or p.stem)
+        if not _is_safe_thread_id(tid) or tid in seen:
+            continue
+        seen.add(tid)
+        mtime = float(summ["mtime"])
+        is_live = (now - mtime) <= 90.0
+        cwd = str(summ.get("cwd") or "")
+        items.append({
+            "id": tid,
+            "source": "codex",
+            "title": summ["title"],
+            "status": "active" if is_live else "idle",
+            "pid_alive": is_live,
+            "role": "codex-cli",
+            "backend": "codex",
+            "model": summ.get("model") or "",
+            "effort": "",
+            "tok_s": None,
+            "batch_id": None,
+            "parent_job_id": None,
+            "elapsed_s": round(max(0.0, now - mtime), 1) if is_live else None,
+            "turn_count": int(summ.get("turn_count") or 0),
+            "tool_calls_count": int(summ.get("tool_calls_count") or 0),
+            "prompt_preview": summ.get("prompt_preview") or "",
+            "latest_headline": summ.get("latest_headline") or "",
+            "latest_output": summ.get("latest_output") or "",
+            "active_tool": summ.get("active_tool") or "",
+            "cwd": cwd,
+            "project_slug": Path(cwd).name if cwd else "",
+            "mtime": mtime,
+            "updated_utc": _epoch_to_iso(mtime),
+            "session_file": str(p),
+            "log_file": None,
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _collect_gemini_cli_threads(limit: int, handoffs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    if not GEMINI_CLI_TMP_DIR.is_dir():
+        return []
+    files: list[tuple[float, Path]] = []
+    try:
+        for p in GEMINI_CLI_TMP_DIR.glob("*/chats/session-*.json"):
+            st = p.stat()
+            if st.st_size >= 100 and not _is_scratch_cli_path(p):
+                files.append((float(st.st_mtime), p))
+    except Exception:
+        return []
+    if not files:
+        return []
+    files.sort(key=lambda t: t[0], reverse=True)
+    now = time.time()
+    items: list[dict[str, Any]] = []
+    for mtime, p in files[: max(limit * 2, 30)]:
+        try:
+            doc = json.loads(p.read_text("utf-8", "replace"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        tid = str(doc.get("sessionId") or p.stem)
+        if not _is_safe_thread_id(tid):
+            continue
+        msgs = doc.get("messages") if isinstance(doc.get("messages"), list) else []
+        title = ""
+        model = str(doc.get("model") or "")
+        latest_text = ""
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            mt = str(m.get("type") or m.get("role") or "").lower()
+            txt = redact_secrets(str(m.get("content") or m.get("text") or "")).strip()
+            if mt == "user" and txt and not title:
+                title = txt.splitlines()[0][:80]
+            elif mt in ("gemini", "model", "assistant") and txt:
+                latest_text = txt[:2400]
+                if m.get("model"):
+                    model = str(m["model"])
+        is_live = (now - mtime) <= 90.0
+        items.append({
+            "id": tid,
+            "source": "gemini",
+            "title": title or tid[:20],
+            "status": "active" if is_live else "idle",
+            "pid_alive": is_live,
+            "role": "gemini-cli",
+            "backend": "gemini-cli",
+            "model": redact_secrets(model),
+            "effort": "",
+            "tok_s": None,
+            "turn_count": len(msgs),
+            "tool_calls_count": 0,
+            "prompt_preview": title[:240],
+            "latest_headline": _extract_clean_headline(latest_text),
+            "latest_output": latest_text,
+            "cwd": str(doc.get("cwd") or ""),
+            "mtime": mtime,
+            "updated_utc": _epoch_to_iso(mtime),
+            "session_file": str(p),
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _parse_claude_jsonl(path: Path, max_messages: int = 200) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    summ = _summarize_claude_file(path) or {}
+    meta: dict[str, Any] = {
+        "session_id": summ.get("session_id") or path.stem,
+        "title": summ.get("title") or path.stem[:16],
+        "cwd": summ.get("cwd") or "",
+        "model": summ.get("model") or "",
+        "effort": "",
+        "turn_count": int(summ.get("turn_count") or 0),
+        "tool_calls_count": int(summ.get("tool_calls_count") or 0),
+    }
+    raw_lines = _read_head_and_tail_lines(path, 32 * 1024, 1536 * 1024)
+    msgs: list[dict[str, Any]] = []
+    cur_model = str(meta["model"] or "")
+    for raw in raw_lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        rt = str(obj.get("type") or "").lower()
+        ts = str(obj.get("timestamp") or "")
+        ep = _iso_to_epoch(ts)
+        if rt == "user":
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            utxt, _, _ = _extract_text_blocks(msg.get("content"))
+            if utxt:
+                msgs.append({
+                    "role": "user",
+                    "ts": ts,
+                    "mtime": ep,
+                    "title": "User Prompt",
+                    "text": utxt[:16000],
+                    "tool_calls": [],
+                })
+        elif rt == "assistant":
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            if msg.get("model") and str(msg["model"]) != "<synthetic>":
+                cur_model = str(msg["model"])
+            atxt, think, tcalls = _extract_text_blocks(msg.get("content"))
+            if atxt or think or tcalls:
+                msgs.append({
+                    "role": "assistant",
+                    "ts": ts,
+                    "mtime": ep,
+                    "title": f"Claude ({cur_model or 'assistant'})",
+                    "model": cur_model,
+                    "text": atxt[:24000],
+                    "thinking": think[:8000] if think else "",
+                    "tool_calls": tcalls,
+                    "is_error": bool(obj.get("isApiErrorMessage")),
+                })
+        elif rt == "system" and str(obj.get("subtype") or "") == "api_error":
+            err_txt = redact_secrets(str(obj.get("error") or obj.get("content") or "API Error"))
+            msgs.append({
+                "role": "system",
+                "ts": ts,
+                "mtime": ep,
+                "title": "Claude Error",
+                "text": err_txt[:4000],
+                "is_error": True,
+            })
+    return meta, _coalesce_tool_batches(msgs, max_messages=max_messages)
+
+
+def _parse_codex_jsonl(path: Path, max_messages: int = 200) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    summ = _summarize_codex_file(path) or {}
+    meta: dict[str, Any] = {
+        "session_id": summ.get("session_id") or path.stem,
+        "title": summ.get("title") or path.stem[:20],
+        "cwd": summ.get("cwd") or "",
+        "model": summ.get("model") or "",
+        "effort": "",
+        "turn_count": int(summ.get("turn_count") or 0),
+        "tool_calls_count": int(summ.get("tool_calls_count") or 0),
+    }
+    raw_lines = _read_head_and_tail_lines(path, 32 * 1024, 1536 * 1024)
+    msgs: list[dict[str, Any]] = []
+    cur_model = str(meta["model"] or "")
+    for raw in raw_lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        et = str(obj.get("type") or "")
+        ts = str(obj.get("timestamp") or "")
+        ep = _iso_to_epoch(ts)
+        pay = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        if et == "turn_context" and pay.get("model"):
+            cur_model = str(pay["model"])
+        elif et == "response_item":
+            pt = str(pay.get("type") or "")
+            if pt == "message":
+                role = str(pay.get("role") or "")
+                txt, _, _ = _extract_text_blocks(pay.get("content"))
+                if role == "user" and txt and not txt.startswith("# AGENTS.md") and "<INSTRUCTIONS>" not in txt[:80]:
+                    msgs.append({
+                        "role": "user",
+                        "ts": ts,
+                        "mtime": ep,
+                        "title": "User Prompt",
+                        "text": txt[:16000],
+                        "tool_calls": [],
+                    })
+                elif role == "assistant" and txt:
+                    msgs.append({
+                        "role": "assistant",
+                        "ts": ts,
+                        "mtime": ep,
+                        "title": f"Codex ({cur_model or 'assistant'})",
+                        "model": cur_model,
+                        "text": txt[:24000],
+                        "tool_calls": [],
+                    })
+            elif pt in ("custom_tool_call", "function_call"):
+                nm = str(pay.get("name") or "tool")
+                inp = redact_secrets(str(pay.get("input") or pay.get("arguments") or ""))
+                msgs.append({
+                    "role": "assistant",
+                    "ts": ts,
+                    "mtime": ep,
+                    "title": f"Tool Call ({nm})",
+                    "model": cur_model,
+                    "text": "",
+                    "tool_calls": [{"name": nm, "args": inp[:220], "args_full": inp[:3000]}],
+                })
+            elif pt in ("custom_tool_call_output", "function_call_output"):
+                out_s = redact_secrets(str(pay.get("output") or "")).strip()
+                if out_s:
+                    msgs.append({
+                        "role": "tool",
+                        "ts": ts,
+                        "mtime": ep,
+                        "title": "Tool Output",
+                        "text": out_s[:4000],
+                    })
+            elif pt == "reasoning":
+                sum_s, _, _ = _extract_text_blocks(pay.get("summary"))
+                if sum_s:
+                    msgs.append({
+                        "role": "assistant",
+                        "ts": ts,
+                        "mtime": ep,
+                        "title": f"Codex Thinking ({cur_model or 'assistant'})",
+                        "model": cur_model,
+                        "text": "",
+                        "thinking": sum_s[:6000],
+                        "tool_calls": [],
+                    })
+    return meta, _coalesce_tool_batches(msgs, max_messages=max_messages)
+
+
+def _resolve_cli_session_file(source: str, thread_id: str) -> Path | None:
+    if not _is_safe_thread_id(thread_id):
+        return None
+    if source == "claude":
+        for t in _collect_claude_threads(limit=120):
+            if t["id"] == thread_id or t["id"].startswith(thread_id):
+                p = _safe_path_under(t.get("session_file"), CLAUDE_PROJECTS_DIR)
+                if p and p.is_file():
+                    return p
+        return _resolve_session_file_in_dir(CLAUDE_PROJECTS_DIR, thread_id)
+    if source == "codex":
+        for _, p in _find_recent_codex_files(max_files=140):
+            if thread_id in p.stem:
+                return _safe_path_under(p, CODEX_SESSIONS_DIR)
+            summ = _summarize_codex_file(p)
+            if summ and (summ.get("session_id") == thread_id or str(summ.get("session_id") or "").startswith(thread_id)):
+                return _safe_path_under(p, CODEX_SESSIONS_DIR)
+        return None
+    if source == "gemini":
+        for t in _collect_gemini_cli_threads(limit=80):
+            if t["id"] == thread_id or t["id"].startswith(thread_id):
+                p = _safe_path_under(t.get("session_file"), GEMINI_CLI_TMP_DIR)
+                if p and p.is_file():
+                    return p
+    return None
+
+
 def _collect_tmux_threads(limit: int, tmux_sessions: list[dict[str, Any]], handoffs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     now = time.time()
     items: list[dict[str, Any]] = []
@@ -4018,12 +4685,24 @@ def collect_threads(source: str = "all", limit: int = 50) -> dict[str, Any]:
 
         threads: list[dict[str, Any]] = []
         per_src_lim = cache_lim
-        counts: dict[str, int] = {"mcp": 0, "omp": 0, "pi": 0, "tmux": 0, "agy": 0}
+        counts: dict[str, int] = {"mcp": 0, "omp": 0, "pi": 0, "tmux": 0, "agy": 0, "claude": 0, "codex": 0, "gemini": 0}
 
         if src in ("all", "agy"):
             agy_items = _collect_agy_threads(per_src_lim, handoffs, by_id, by_short)
             counts["agy"] = len(agy_items)
             threads.extend(agy_items)
+        if src in ("all", "claude"):
+            cl_items = _collect_claude_threads(min(per_src_lim, 35) if src == "all" else per_src_lim, handoffs)
+            counts["claude"] = len(cl_items)
+            threads.extend(cl_items)
+        if src in ("all", "codex"):
+            cx_items = _collect_codex_threads(min(per_src_lim, 35) if src == "all" else per_src_lim, handoffs)
+            counts["codex"] = len(cx_items)
+            threads.extend(cx_items)
+        if src in ("all", "gemini"):
+            gm_items = _collect_gemini_cli_threads(min(per_src_lim, 20) if src == "all" else per_src_lim, handoffs)
+            counts["gemini"] = len(gm_items)
+            threads.extend(gm_items)
         if src in ("all", "mcp"):
             mcp_items = _collect_mcp_threads(per_src_lim, handoffs)
             counts["mcp"] = len(mcp_items)
@@ -4483,9 +5162,9 @@ def _resolve_session_file_in_dir(root: Path, thread_id: str) -> Path | None:
 _AGY_TRANSCRIPT_CACHE: dict[str, tuple[float, int, list[dict[str, Any]]]] = {}
 _CONSOLIDATED_OUTPUTS_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
 _AGY_SUBAGENT_ACTIVITY_CACHE: dict[str, tuple[float, int, dict[str, Any]]] = {}
-_ALL_LANES_ROLLUP_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_ALL_LANES_ROLLUP_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
 _ALL_LANES_ROLLUP_LOCK = threading.Lock()
-_ALL_LANES_ROLLUP_REFRESHING: set[int] = set()
+_ALL_LANES_ROLLUP_REFRESHING: set[tuple[str, int]] = set()
 
 
 def _extract_clean_headline(raw_text: str, fallback: str = "", max_chars: int = 180) -> str:
@@ -4870,7 +5549,54 @@ def _build_lane_rollup(
     }
 
 
-def _compute_all_lanes_rollup(lim: int) -> dict[str, Any]:
+def _collect_child_tree_mcp_jobs(root_job_id: str, all_jobs: list[dict[str, Any]], max_depth: int = 4) -> list[dict[str, Any]]:
+    by_parent: dict[str, list[dict[str, Any]]] = {}
+    for j in all_jobs:
+        pj = str(j.get("parent_job_id") or "").strip()
+        if pj:
+            by_parent.setdefault(pj, []).append(j)
+    out: list[tuple[int, dict[str, Any]]] = []
+    seen: set[str] = {root_job_id}
+    queue_bfs: list[tuple[str, int]] = [(root_job_id, 0)]
+    while queue_bfs:
+        cur, d = queue_bfs.pop(0)
+        if d >= max_depth:
+            continue
+        for ch in by_parent.get(cur, []):
+            cid = str(ch.get("job_id") or "")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            out.append((d + 1, ch))
+            queue_bfs.append((cid, d + 1))
+    res: list[dict[str, Any]] = []
+    for d, j in out:
+        jid = str(j.get("job_id") or "")
+        st_ep = _iso_to_epoch(j.get("finished_at")) or _iso_to_epoch(j.get("started_at")) or 0.0
+        out_txt = redact_secrets(str(j.get("answer") or j.get("error") or j.get("task_preview") or "")).strip()
+        res.append({
+            "id": jid,
+            "source": "mcp",
+            "title": redact_secrets(f"{jid} · {j.get('role') or 'worker'} ({j.get('backend') or 'pi'})"),
+            "status": str(j.get("status") or "idle"),
+            "role": str(j.get("role") or "worker"),
+            "backend": str(j.get("backend") or "pi"),
+            "model": str(j.get("model_id") or j.get("model") or ""),
+            "effort": str(j.get("effort") or ""),
+            "depth": d,
+            "tok_s": _compute_usage_tok_s(j.get("usage"), elapsed_s=j.get("elapsed_s"), fallback_chars=len(out_txt)),
+            "elapsed_s": j.get("elapsed_s"),
+            "done_check_passed": j.get("done_check_passed"),
+            "parent_job_id": j.get("parent_job_id"),
+            "mtime": float(st_ep),
+            "updated_utc": str(j.get("finished_at") or j.get("started_at") or ""),
+            "latest_output": out_txt[:2400],
+        })
+    return res
+
+
+def _compute_all_lanes_rollup(lim: int, source_filter: str = "all") -> dict[str, Any]:
+    src_f = (source_filter or "all").strip().lower()
     by_id, _ = _load_agy_summaries()
     th_doc = collect_threads(source="all", limit=240)
     all_threads = th_doc.get("threads") or []
@@ -4880,42 +5606,35 @@ def _compute_all_lanes_rollup(lim: int) -> dict[str, Any]:
     ]
     non_agy = [
         t for t in all_threads
-        if t.get("source") != "agy" and not t.get("is_smoke_test")
+        if t.get("source") not in ("agy", "claude", "codex", "gemini") and not t.get("is_smoke_test")
     ]
 
     local_by_lane: dict[str, list[dict[str, Any]]] = {}
     for w in non_agy:
-        lid = str(w.get("agy_lane_id") or w.get("agy_conv_id") or w.get("parent_conv_id") or "")
-        if lid:
-            local_by_lane.setdefault(lid, []).append(w)
+        for cand in (w.get("parent_conv_id"), w.get("agy_lane_id"), w.get("agy_conv_id")):
+            lid = str(cand or "").strip()
+            if lid and lid != "standalone":
+                local_by_lane.setdefault(lid, []).append(w)
+                break
 
-    jobs_by_id = {str(j.get("job_id") or ""): j for j in _load_mcp_jobs_merged()}
+    all_mcp_jobs = _load_mcp_jobs_merged()
+    jobs_by_id = {str(j.get("job_id") or ""): j for j in all_mcp_jobs}
     lanes_out: list[dict[str, Any]] = []
     tot_active_all = 0
     tot_agents_all = 0
     tot_tok_s_all = 0.0
 
-    for ln_t in agy_top[:lim]:
-        cid = str(ln_t.get("id") or "")
-        title = str(ln_t.get("title") or cid[:8])
-        coord_act = _peek_agy_subagent_activity(cid, max_turns=1, tail_bytes=48 * 1024)
-        raw_t_mod = str(ln_t.get("model") or "").strip()
-        coord_model = (
-            (raw_t_mod if raw_t_mod and raw_t_mod != "agy-app" else "")
-            or str(coord_act.get("latest_model") or "").strip()
-            or _peek_agy_transcript_model(cid)
-            or "agy-app"
-        )
-        coord_headline = coord_act.get("latest_headline") or ""
-        agy_subs = _read_agy_subagents(cid, by_id)
-        lw_raw = local_by_lane.get(cid, [])
-
-        lw_compact: list[dict[str, Any]] = []
-        for w in lw_raw[:25]:
+    def _to_lw_compact(lw_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out_lw: list[dict[str, Any]] = []
+        seen_lw: set[str] = set()
+        for w in lw_list[:25]:
             wid = str(w.get("id") or "")
+            if not wid or wid in seen_lw:
+                continue
+            seen_lw.add(wid)
             j = jobs_by_id.get(wid) or {} if w.get("source") == "mcp" else {}
-            latest_out = redact_secrets(str(j.get("answer") or j.get("error") or w.get("prompt_preview") or "")).strip()
-            lw_compact.append({
+            latest_out = redact_secrets(str(w.get("latest_output") or j.get("answer") or j.get("error") or w.get("prompt_preview") or "")).strip()
+            out_lw.append({
                 "id": wid,
                 "source": str(w.get("source") or "mcp"),
                 "title": redact_secrets(str(w.get("title") or wid)),
@@ -4924,6 +5643,7 @@ def _compute_all_lanes_rollup(lim: int) -> dict[str, Any]:
                 "backend": str(w.get("backend") or ""),
                 "model": str(w.get("model") or ""),
                 "effort": str(w.get("effort") or ""),
+                "depth": int(w.get("depth") or 1),
                 "tok_s": w.get("tok_s"),
                 "elapsed_s": j.get("elapsed_s") if j else w.get("elapsed_s"),
                 "done_check_passed": j.get("done_check_passed") if j else None,
@@ -4932,60 +5652,196 @@ def _compute_all_lanes_rollup(lim: int) -> dict[str, Any]:
                 "updated_utc": str(w.get("updated_utc") or ""),
                 "latest_output": latest_out[:1200],
             })
+        return out_lw
 
-        rollup = _build_lane_rollup(
-            lane_id=cid,
-            lane_title=title,
-            coord_model=coord_model,
-            agy_subagents=agy_subs,
-            local_workers=lw_compact,
-            swarm_board=[],
-            max_sub_turns=1,
-            max_sub_events=0,
-            max_peek_subs=8,
-            tail_bytes=32 * 1024,
-            hard_peek_cap=True,
-        )
-        board_cnt = int(ln_t.get("swarm_board_count") or 0)
-        is_coord_active = str(ln_t.get("status") or "").lower() in ("active", "running")
-        active_agents = [a for a in rollup["agents"] if a["status_bucket"] == "active"]
-        error_agents = [a for a in rollup["agents"] if a["status_bucket"] == "error"]
-        recent_done = [a for a in rollup["agents"] if a["status_bucket"] not in ("active", "error")][:5]
+    if src_f in ("all", "agy"):
+        for ln_t in agy_top[:lim]:
+            cid = str(ln_t.get("id") or "")
+            title = str(ln_t.get("title") or cid[:8])
+            coord_act = _peek_agy_subagent_activity(cid, max_turns=1, tail_bytes=48 * 1024)
+            raw_t_mod = str(ln_t.get("model") or "").strip()
+            coord_model = (
+                (raw_t_mod if raw_t_mod and raw_t_mod != "agy-app" else "")
+                or str(coord_act.get("latest_model") or "").strip()
+                or _peek_agy_transcript_model(cid)
+                or "agy-app"
+            )
+            coord_headline = coord_act.get("latest_headline") or ""
+            agy_subs = _read_agy_subagents(cid, by_id)
+            lw_compact = _to_lw_compact(local_by_lane.get(cid, []))
+            rollup = _build_lane_rollup(
+                lane_id=cid,
+                lane_title=title,
+                coord_model=coord_model,
+                agy_subagents=agy_subs,
+                local_workers=lw_compact,
+                swarm_board=[],
+                max_sub_turns=1,
+                max_sub_events=0,
+                max_peek_subs=8,
+                tail_bytes=32 * 1024,
+                hard_peek_cap=True,
+            )
+            board_cnt = int(ln_t.get("swarm_board_count") or 0)
+            is_coord_active = str(ln_t.get("status") or "").lower() in ("active", "running")
+            active_agents = [a for a in rollup["agents"] if a["status_bucket"] == "active"]
+            error_agents = [a for a in rollup["agents"] if a["status_bucket"] == "error"]
+            recent_done = [a for a in rollup["agents"] if a["status_bucket"] not in ("active", "error")][:5]
+            tot_active_all += rollup["active_count"] + (1 if is_coord_active else 0)
+            tot_agents_all += rollup["total_agents"]
+            tot_tok_s_all += rollup["total_local_tok_s"]
+            lanes_out.append({
+                "lane_id": cid,
+                "source": "agy",
+                "cli_badge": "AGY",
+                "title": title,
+                "status": "active" if (is_coord_active or rollup["active_count"] > 0) else str(ln_t.get("status") or "idle"),
+                "coord_active": is_coord_active,
+                "model": coord_model,
+                "coord_active_tool": str(coord_act.get("active_tool") or ""),
+                "coord_headline": coord_headline,
+                "coord_latest_output": coord_act.get("latest_output", "")[:1600],
+                "mtime": max(float(ln_t.get("mtime") or 0.0), max((float(a.get("mtime") or 0.0) for a in rollup["agents"]), default=0.0)),
+                "updated_utc": str(ln_t.get("updated_utc") or ""),
+                "counts": {
+                    "total_agents": rollup["total_agents"],
+                    "active": rollup["active_count"],
+                    "done": rollup["done_count"],
+                    "error": rollup["error_count"],
+                    "agy_subs": rollup["subagent_count"],
+                    "local_workers": rollup["local_worker_count"],
+                    "board_posts": board_cnt,
+                    "tok_s": rollup["total_local_tok_s"],
+                },
+                "model_counts": rollup["model_counts"],
+                "active_agents": active_agents[:12],
+                "error_agents": error_agents[:6],
+                "recent_agents": recent_done,
+            })
 
-        tot_active_all += rollup["active_count"] + (1 if is_coord_active else 0)
-        tot_agents_all += rollup["total_agents"]
-        tot_tok_s_all += rollup["total_local_tok_s"]
+    cli_badge_map = {"claude": "Claude Code", "codex": "Codex CLI", "gemini": "Gemini CLI"}
+    for cli_src, cli_lim in (("claude", 10), ("codex", 10), ("gemini", 6)):
+        if src_f not in ("all", cli_src):
+            continue
+        cli_rows = [t for t in all_threads if t.get("source") == cli_src and not t.get("is_smoke_test")]
+        if not cli_rows:
+            if cli_src == "claude":
+                cli_rows = _collect_claude_threads(lim if src_f == cli_src else cli_lim, [])
+            elif cli_src == "codex":
+                cli_rows = _collect_codex_threads(lim if src_f == cli_src else cli_lim, [])
+            elif cli_src == "gemini":
+                cli_rows = _collect_gemini_cli_threads(lim if src_f == cli_src else cli_lim, [])
+        cli_rows = cli_rows[: (lim if src_f == cli_src else cli_lim)]
+        for ct in cli_rows:
+            cid = str(ct.get("id") or "")
+            title = str(ct.get("title") or cid[:16])
+            cmod = str(ct.get("model") or cli_src)
+            lw_compact = _to_lw_compact(local_by_lane.get(cid, []))
+            rollup = _build_lane_rollup(
+                lane_id=cid,
+                lane_title=title,
+                coord_model=cmod,
+                agy_subagents=[],
+                local_workers=lw_compact,
+                swarm_board=[],
+                max_sub_turns=1,
+                max_sub_events=0,
+            )
+            is_coord_active = str(ct.get("status") or "").lower() in ("active", "running")
+            active_agents = [a for a in rollup["agents"] if a["status_bucket"] == "active"]
+            error_agents = [a for a in rollup["agents"] if a["status_bucket"] == "error"]
+            recent_done = [a for a in rollup["agents"] if a["status_bucket"] not in ("active", "error")][:5]
+            tot_active_all += rollup["active_count"] + (1 if is_coord_active else 0)
+            tot_agents_all += rollup["total_agents"]
+            tot_tok_s_all += rollup["total_local_tok_s"]
+            lanes_out.append({
+                "lane_id": cid,
+                "source": cli_src,
+                "cli_badge": cli_badge_map[cli_src],
+                "title": title,
+                "status": "active" if (is_coord_active or rollup["active_count"] > 0) else str(ct.get("status") or "idle"),
+                "coord_active": is_coord_active,
+                "model": cmod,
+                "coord_active_tool": str(ct.get("active_tool") or ""),
+                "coord_headline": str(ct.get("latest_headline") or ct.get("prompt_preview") or ""),
+                "coord_latest_output": str(ct.get("latest_output") or "")[:1600],
+                "mtime": max(float(ct.get("mtime") or 0.0), max((float(a.get("mtime") or 0.0) for a in rollup["agents"]), default=0.0)),
+                "updated_utc": str(ct.get("updated_utc") or ""),
+                "counts": {
+                    "total_agents": rollup["total_agents"],
+                    "active": rollup["active_count"],
+                    "done": rollup["done_count"],
+                    "error": rollup["error_count"],
+                    "agy_subs": 0,
+                    "local_workers": rollup["local_worker_count"],
+                    "board_posts": 0,
+                    "tok_s": rollup["total_local_tok_s"],
+                },
+                "model_counts": rollup["model_counts"],
+                "active_agents": active_agents[:12],
+                "error_agents": error_agents[:6],
+                "recent_agents": recent_done,
+            })
 
-        lanes_out.append({
-            "lane_id": cid,
-            "source": "agy",
-            "title": title,
-            "status": "active" if (is_coord_active or rollup["active_count"] > 0) else str(ln_t.get("status") or "idle"),
-            "coord_active": is_coord_active,
-            "model": coord_model,
-            "coord_active_tool": str(coord_act.get("active_tool") or ""),
-            "coord_headline": coord_headline,
-            "coord_latest_output": coord_act.get("latest_output", "")[:1600],
-            "mtime": max(
-                float(ln_t.get("mtime") or 0.0),
-                max((float(a.get("mtime") or 0.0) for a in rollup["agents"]), default=0.0),
-            ),
-            "updated_utc": str(ln_t.get("updated_utc") or ""),
-            "counts": {
-                "total_agents": rollup["total_agents"],
-                "active": rollup["active_count"],
-                "done": rollup["done_count"],
-                "error": rollup["error_count"],
-                "agy_subs": rollup["subagent_count"],
-                "local_workers": rollup["local_worker_count"],
-                "board_posts": board_cnt,
-                "tok_s": rollup["total_local_tok_s"],
-            },
-            "model_counts": rollup["model_counts"],
-            "active_agents": active_agents[:12],
-            "error_agents": error_agents[:6],
-            "recent_agents": recent_done,
-        })
+    if src_f in ("all", "mcp", "pi", "local"):
+        attached_ids = {l["lane_id"] for l in lanes_out}
+        mcp_rows = [t for t in all_threads if t.get("source") == "mcp" and not t.get("is_smoke_test")]
+        for mt in mcp_rows:
+            jid = str(mt.get("id") or "")
+            p_conv = str(mt.get("parent_conv_id") or mt.get("agy_lane_id") or "").strip()
+            if mt.get("parent_job_id") or (p_conv and p_conv != "standalone" and p_conv in attached_ids):
+                continue
+            jrec = jobs_by_id.get(jid) or {}
+            child_lw = _collect_child_tree_mcp_jobs(jid, all_mcp_jobs)
+            if not child_lw and str(jrec.get("mode") or "") != "orchestrate" and str(mt.get("status") or "") not in ("running", "queued", "active"):
+                continue
+            title = str(mt.get("title") or jid)
+            cmod = str(mt.get("model") or "qwen4")
+            rollup = _build_lane_rollup(
+                lane_id=jid,
+                lane_title=title,
+                coord_model=cmod,
+                agy_subagents=[],
+                local_workers=_to_lw_compact(child_lw),
+                swarm_board=[],
+                max_sub_turns=1,
+                max_sub_events=0,
+            )
+            is_coord_active = str(mt.get("status") or "").lower() in ("running", "queued", "active")
+            active_agents = [a for a in rollup["agents"] if a["status_bucket"] == "active"]
+            error_agents = [a for a in rollup["agents"] if a["status_bucket"] == "error"]
+            recent_done = [a for a in rollup["agents"] if a["status_bucket"] not in ("active", "error")][:5]
+            tot_active_all += rollup["active_count"] + (1 if is_coord_active else 0)
+            tot_agents_all += rollup["total_agents"]
+            tot_tok_s_all += rollup["total_local_tok_s"]
+            lanes_out.append({
+                "lane_id": jid,
+                "source": "mcp",
+                "cli_badge": "MCP Swarm",
+                "title": title,
+                "status": "active" if (is_coord_active or rollup["active_count"] > 0) else str(mt.get("status") or "idle"),
+                "coord_active": is_coord_active,
+                "model": cmod,
+                "coord_active_tool": "",
+                "coord_headline": _extract_clean_headline(str(jrec.get("answer") or mt.get("prompt_preview") or "")),
+                "coord_latest_output": redact_secrets(str(jrec.get("answer") or mt.get("prompt_preview") or ""))[:1600],
+                "mtime": max(float(mt.get("mtime") or 0.0), max((float(a.get("mtime") or 0.0) for a in rollup["agents"]), default=0.0)),
+                "updated_utc": str(mt.get("updated_utc") or ""),
+                "counts": {
+                    "total_agents": rollup["total_agents"],
+                    "active": rollup["active_count"],
+                    "done": rollup["done_count"],
+                    "error": rollup["error_count"],
+                    "agy_subs": 0,
+                    "local_workers": rollup["local_worker_count"],
+                    "board_posts": 0,
+                    "tok_s": rollup["total_local_tok_s"],
+                },
+                "model_counts": rollup["model_counts"],
+                "active_agents": active_agents[:12],
+                "error_agents": error_agents[:6],
+                "recent_agents": recent_done,
+            })
 
     lanes_out.sort(
         key=lambda l: (
@@ -4995,43 +5851,67 @@ def _compute_all_lanes_rollup(lim: int) -> dict[str, Any]:
         ),
         reverse=True,
     )
+    if src_f == "all" and len(lanes_out) > lim:
+        # Preserve visibility of non-AGY CLIs alongside top AGY/MCP lanes
+        kept: list[dict[str, Any]] = []
+        seen_lids: set[str] = set()
+        for cli_k in ("claude", "codex", "gemini"):
+            for ln in [x for x in lanes_out if x.get("source") == cli_k][:3]:
+                kept.append(ln)
+                seen_lids.add(ln["lane_id"])
+        for ln in lanes_out:
+            if ln["lane_id"] not in seen_lids and len(kept) < lim:
+                kept.append(ln)
+                seen_lids.add(ln["lane_id"])
+        kept.sort(key=lambda l: (1 if l["counts"]["active"] > 0 else 0, 1 if l["coord_active"] else 0, float(l.get("mtime") or 0.0)), reverse=True)
+        lanes_out = kept[:lim]
+    else:
+        lanes_out = lanes_out[:lim]
+    source_counts: dict[str, int] = {}
+    for l in lanes_out:
+        skey = str(l.get("source") or "other")
+        source_counts[skey] = source_counts.get(skey, 0) + 1
+
     payload = {
         "ok": True,
         "lane_count": len(lanes_out),
         "total_agents": tot_agents_all,
         "total_active": tot_active_all,
         "total_local_tok_s": round(tot_tok_s_all, 1),
+        "source_counts": source_counts,
         "lanes": lanes_out,
         "updated_utc": utc_now_iso(),
     }
     with _ALL_LANES_ROLLUP_LOCK:
-        _ALL_LANES_ROLLUP_CACHE[lim] = (time.time(), payload)
+        _ALL_LANES_ROLLUP_CACHE[(src_f, lim)] = (time.time(), payload)
     return payload
 
 
-def collect_all_lanes_rollup(limit: int = 20) -> dict[str, Any]:
-    """Executive mission-control roll-up across ALL top-level AGY lanes with stale-while-revalidate caching."""
-    lim = max(1, min(int(limit or 20), 40))
-    cache_lim = 20 if lim <= 20 else lim
+def collect_all_lanes_rollup(limit: int = 20, source: str = "all") -> dict[str, Any]:
+    """Executive mission-control roll-up across ALL CLIs (AGY, Claude, Codex, Gemini, MCP, Pi) with SWR cache."""
+    lim = max(1, min(int(limit or 20), 60))
+    src_f = (source or "all").strip().lower()
+    cache_lim = 25 if lim <= 25 else lim
+    ck = (src_f, cache_lim)
     now = time.time()
     with _ALL_LANES_ROLLUP_LOCK:
-        cached = _ALL_LANES_ROLLUP_CACHE.get(cache_lim)
-        already_refreshing = cache_lim in _ALL_LANES_ROLLUP_REFRESHING
+        cached = _ALL_LANES_ROLLUP_CACHE.get(ck)
+        already_refreshing = ck in _ALL_LANES_ROLLUP_REFRESHING
     if cached:
         age = now - cached[0]
         if age >= 8.0 and not already_refreshing:
-            def _bg_refresh(target_lim: int) -> None:
+            def _bg_refresh(target_src: str, target_lim: int) -> None:
                 try:
-                    _compute_all_lanes_rollup(target_lim)
+                    _compute_all_lanes_rollup(target_lim, source_filter=target_src)
                 finally:
                     with _ALL_LANES_ROLLUP_LOCK:
-                        _ALL_LANES_ROLLUP_REFRESHING.discard(target_lim)
+                        _ALL_LANES_ROLLUP_REFRESHING.discard((target_src, target_lim))
 
             with _ALL_LANES_ROLLUP_LOCK:
-                if cache_lim not in _ALL_LANES_ROLLUP_REFRESHING:
-                    _ALL_LANES_ROLLUP_REFRESHING.add(cache_lim)
+                if ck not in _ALL_LANES_ROLLUP_REFRESHING:
+                    _ALL_LANES_ROLLUP_REFRESHING.add(ck)
                     threading.Thread(
-                        target=_bg_refresh, args=(cache_lim,), name="lanes-rollup-swr", daemon=True
+                        target=_bg_refresh, args=(src_f, cache_lim), name="lanes-rollup-swr", daemon=True
                     ).start()
         if age < 120.0:
             doc = cached[1]
@@ -5042,7 +5922,7 @@ def collect_all_lanes_rollup(limit: int = 20) -> dict[str, Any]:
                 return out
             return doc
 
-    doc = _compute_all_lanes_rollup(cache_lim)
+    doc = _compute_all_lanes_rollup(cache_lim, source_filter=src_f)
     if lim < cache_lim and len(doc.get("lanes") or []) > lim:
         out = dict(doc)
         out["lanes"] = list(doc["lanes"][:lim])
@@ -5793,12 +6673,25 @@ def collect_thread_detail(source: str, thread_id: str, max_messages: int = 200) 
         thread_summary["agy_lane_title"] = ltitle
         thread_summary["agy_conv_id"] = lid if lid != "standalone" else None
         thread_summary["agy_conv_title"] = ltitle if lid != "standalone" else None
+        child_lw = _collect_child_tree_mcp_jobs(thread_id, jobs)
+        mcp_rollup = _build_lane_rollup(
+            lane_id=thread_id,
+            lane_title=thread_summary["title"],
+            coord_model=mcp_model or "qwen4",
+            agy_subagents=[],
+            local_workers=child_lw,
+            swarm_board=[],
+            max_sub_turns=2,
+            max_sub_events=80,
+        )
         return 200, {
             "ok": True,
             "source": "mcp",
             "id": thread_id,
             "thread": thread_summary,
             "messages": messages,
+            "local_workers": child_lw,
+            "lane_rollup": mcp_rollup,
             "live_stream": live_stream,
             "tok_s": tok_s,
             "raw_log_tail": raw_tail,
@@ -5812,6 +6705,80 @@ def collect_thread_detail(source: str, thread_id: str, max_messages: int = 200) 
                 "usage": job.get("usage") or meta.get("usage") or {},
                 "routing": job.get("routing") or {},
             },
+            "redaction": "enabled",
+            "updated_utc": utc_now_iso(),
+        }
+
+    if src in ("claude", "codex", "gemini"):
+        sess_p = _resolve_cli_session_file(src, thread_id)
+        if sess_p is None:
+            return 404, {"ok": False, "error": "thread_not_found"}
+        if src == "claude":
+            meta, messages = _parse_claude_jsonl(sess_p, max_messages=max_messages)
+        elif src == "codex":
+            meta, messages = _parse_codex_jsonl(sess_p, max_messages=max_messages)
+        else:
+            meta, messages = ({"session_id": thread_id, "title": thread_id[:20], "cwd": "", "model": ""}, [])
+            try:
+                gdoc = json.loads(sess_p.read_text("utf-8", "replace"))
+                if isinstance(gdoc, dict):
+                    meta["session_id"] = str(gdoc.get("sessionId") or thread_id)
+                    meta["model"] = str(gdoc.get("model") or "")
+                    for idx_g, gm in enumerate(gdoc.get("messages") or []):
+                        if not isinstance(gm, dict):
+                            continue
+                        role_g = "user" if str(gm.get("type") or gm.get("role") or "").lower() == "user" else "assistant"
+                        txt_g = redact_secrets(str(gm.get("content") or gm.get("text") or "")).strip()
+                        if txt_g:
+                            messages.append({"index": idx_g + 1, "role": role_g, "ts": str(gm.get("timestamp") or ""), "model": str(gm.get("model") or meta["model"]), "text": txt_g[:16000], "tool_calls": []})
+            except Exception:
+                pass
+        real_id = str(meta.get("session_id") or thread_id)
+        cwd = str(meta.get("cwd") or "")
+        st_f = sess_p.stat()
+        is_live = (time.time() - st_f.st_mtime) <= 90.0
+        cmod = str(meta.get("model") or src)
+        local_workers = _collect_linked_local_workers(real_id)
+        if real_id != thread_id:
+            extra_lw = _collect_linked_local_workers(thread_id)
+            seen_lw = {str(x.get("id") or "") for x in local_workers}
+            local_workers.extend([x for x in extra_lw if str(x.get("id") or "") not in seen_lw])
+        cli_rollup = _build_lane_rollup(
+            lane_id=real_id,
+            lane_title=str(meta.get("title") or real_id[:16]),
+            coord_model=cmod,
+            agy_subagents=[],
+            local_workers=local_workers,
+            swarm_board=[],
+            max_sub_turns=2,
+            max_sub_events=80,
+        )
+        t_cli = {
+            "id": real_id,
+            "source": src,
+            "title": str(meta.get("title") or Path(cwd).name or real_id[:16]),
+            "agent_label": f"{src} · {cmod}",
+            "status": "active" if is_live else "idle",
+            "pid_alive": is_live,
+            "role": src,
+            "backend": src,
+            "model": cmod,
+            "effort": str(meta.get("effort") or ""),
+            "cwd": cwd,
+            "updated_utc": _epoch_to_iso(st_f.st_mtime),
+            "turn_count": int(meta.get("turn_count") or len(messages)),
+            "tool_calls_count": int(meta.get("tool_calls_count") or 0),
+        }
+        return 200, {
+            "ok": True,
+            "source": src,
+            "id": real_id,
+            "thread": t_cli,
+            "messages": messages,
+            "local_workers": local_workers,
+            "lane_rollup": cli_rollup,
+            "raw_log_tail": _read_log_tail(sess_p, max_bytes=12288, max_lines=35),
+            "meta": {"session_file": str(sess_p)},
             "redaction": "enabled",
             "updated_utc": utc_now_iso(),
         }
@@ -6743,7 +7710,7 @@ class CockpitEngine:
             pass
         t_cluster = threading.Thread(target=self._cluster_loop, name="cluster-poller", daemon=True)
         t_fast = threading.Thread(target=self._fast_loop, name="fast-poller", daemon=True)
-        t_warm = threading.Thread(target=lambda: collect_all_lanes_rollup(20), name="lanes-rollup-prewarm", daemon=True)
+        t_warm = threading.Thread(target=lambda: collect_all_lanes_rollup(25, source="all"), name="lanes-rollup-prewarm", daemon=True)
         t_cluster.start()
         t_fast.start()
         t_warm.start()
@@ -7205,6 +8172,7 @@ details.think-det summary { cursor: pointer; font-size: 11px; color: var(--viole
     <div class="controls">
       <span id="clockTxt" class="mono" style="color:var(--muted);font-size:11.5px;">--:--:--Z</span>
       <button id="pauseBtn" class="btn" onclick="togglePause()">Pause</button>
+      <a class="btn-link mono" href="/app" style="color:var(--cyan);border-color:rgba(56,189,248,0.45)">⚡ Full Command Deck (/app)</a>
       <a class="btn-link mono" href="/api/state?pretty=1" target="_blank">/api/state</a>
     </div>
   </div>
@@ -8942,6 +9910,262 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+def _resolve_dashboard_html_path() -> Path | None:
+    env_p = os.environ.get("SWARM_DASHBOARD_HTML", "").strip()
+    cands: list[Path] = []
+    if env_p:
+        cands.append(Path(env_p))
+    cands.append(Path.home() / ".local" / "lib" / "local-llm-swarm-mcp" / "dashboard.html")
+    cands.append(Path(__file__).resolve().parent.parent / "mcp-app-ui" / "dist" / "dashboard.html")
+    for p in cands:
+        try:
+            if p.is_file():
+                return p
+        except Exception:
+            continue
+    return None
+
+
+def _resolve_swarm_ctl_bin() -> str | None:
+    env_b = os.environ.get("SWARM_CTL_BIN", "").strip()
+    cands = ([env_b] if env_b else []) + [
+        str(Path.home() / ".local" / "bin" / "local-subagent-ctl"),
+        str(Path(__file__).resolve().parent.parent / "mcp-server" / "bin" / "local-subagent-ctl"),
+        shutil.which("local-subagent-ctl") or "",
+    ]
+    for c in cands:
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
+def _handle_standalone_mcp_tool(name: str, args: dict[str, Any], engine: Any) -> dict[str, Any]:
+    """Execute MCP App tools for the standalone browser Command Deck (/app) without needing AGY App."""
+    nm = str(name or "").strip()
+    a = args if isinstance(args, dict) else {}
+
+    if nm == "local_swarm_lanes_rollup":
+        return collect_all_lanes_rollup(limit=int(a.get("limit") or 20), source=str(a.get("source") or "all"))
+    if nm == "local_swarm_threads":
+        return collect_threads(source=str(a.get("source") or "all"), limit=int(a.get("limit") or 120))
+    if nm == "local_swarm_thread_detail":
+        _, doc = collect_thread_detail(
+            str(a.get("source") or "agy"),
+            str(a.get("thread_id") or ""),
+            max_messages=int(a.get("limit") or 160),
+        )
+        return doc
+    if nm == "local_swarm_outputs":
+        return collect_consolidated_outputs(lane_id=str(a.get("lane") or "all"), limit=int(a.get("limit") or 100))
+    if nm == "local_models":
+        st = engine.get_state() if engine else {}
+        engines_raw = st.get("engines") or []
+        eng_out = []
+        tot_tok_s = 0.0
+        up_req = 0
+        for e in engines_raw:
+            up = bool(e.get("up"))
+            aid = str(e.get("id") or "")
+            ep = str(e.get("endpoint") or "")
+            if "8014" in ep or ("qwen4" in aid and "8015" not in ep and "qwengine" not in aid):
+                alias = "qwen4"
+            elif "8012" in ep or "flashnext" in aid or "flash-next" in aid:
+                alias = "flash-next"
+            else:
+                alias = aid
+            is_opt = alias not in ("qwen4", "flash-next")
+            tps = float(e.get("decode_tokps") or e.get("gen_tok_s") or 0.0)
+            if up:
+                tot_tok_s += tps
+                if not is_opt:
+                    up_req += 1
+            ctx_len = int(e.get("context_len") or 0)
+            ctx_human = (
+                f"{round(ctx_len / 1048576)}M"
+                if ctx_len >= 1000000
+                else (f"{round(ctx_len / 1024)}K" if ctx_len >= 1000 else str(e.get("ctx_human") or "1M+"))
+            )
+            kv_gpu = float(e.get("kv_gpu_tokens") or 0)
+            kv_host = float(e.get("kv_host_tokens") or 0)
+            kv_tot = int(kv_gpu + kv_host)
+            kv_used = e.get("kv_used_tokens")
+            kv_pct = round((float(kv_used) / kv_gpu) * 100.0, 1) if (kv_gpu > 0 and kv_used is not None) else e.get("kv_usage_pct")
+            eng_out.append({
+                "id": aid,
+                "alias": alias,
+                "tier": "worker" if alias == "qwen4" else ("orchestrator" if alias == "flash-next" else "aux"),
+                "role": e.get("name") or e.get("role") or alias,
+                "node": e.get("host") or "local",
+                "gpu": e.get("gpu") or "",
+                "display_endpoint": ep,
+                "optional": is_opt,
+                "up": up,
+                "status": "up" if up else "down",
+                "primary_model": e.get("model") or alias,
+                "engine": e.get("engine") or "sglang",
+                "ctx_human": ctx_human,
+                "probe_ms": e.get("latency_ms") or e.get("probe_ms") or 0,
+                "metrics": {
+                    "gen_throughput_tok_s": tps,
+                    "running_reqs": int(e.get("running_reqs") or 0),
+                    "queued_reqs": int(e.get("queue_reqs") or e.get("queued_reqs") or 0),
+                    "cache_hit_rate_pct": e.get("cache_hit_pct"),
+                    "kv_used_tokens": kv_used,
+                    "kv_total_tokens": kv_tot,
+                    "kv_total_human": f"{kv_tot / 1e6:.2f}M" if kv_tot >= 1_000_000 else (f"{kv_tot // 1000}K" if kv_tot > 0 else ""),
+                    "kv_usage_pct": kv_pct,
+                    "kv_memory_gb": e.get("kv_gpu_gb"),
+                },
+            })
+        return {
+            "ok": True,
+            "timestamp_utc": utc_now_iso(),
+            "summary": {
+                "up_required": up_req,
+                "total_required": max(up_req, 2),
+                "up_total": up_req,
+                "total_endpoints": len(eng_out),
+                "aggregate_gen_tok_s": round(tot_tok_s, 1),
+                "running_reqs": sum(x["metrics"]["running_reqs"] for x in eng_out),
+                "queued_reqs": sum(x["metrics"]["queued_reqs"] for x in eng_out),
+                "active_pi_workers": 0,
+            },
+            "engines": eng_out,
+            "active_pi_workers": [],
+        }
+
+    ctl = _resolve_swarm_ctl_bin()
+    if not ctl:
+        return {"ok": False, "error": f"Tool {nm} requires local-subagent-ctl installed on PATH or SWARM_CTL_BIN"}
+
+    cmd: list[str] = [ctl, "--json"]
+    if nm == "local_subagent_status":
+        cmd.extend(["status", "--limit", str(int(a.get("limit") or 30))])
+        if a.get("job_id"):
+            cmd.extend(["--job-id", str(a["job_id"])])
+        if a.get("batch_id"):
+            cmd.extend(["--batch-id", str(a["batch_id"])])
+    elif nm == "local_subagent_tree":
+        cmd.append("tree")
+        if a.get("job_id"):
+            cmd.extend(["--job-id", str(a["job_id"])])
+        cmd.extend(["--limit", str(int(a.get("limit") or 25))])
+    elif nm == "local_subagent_spawn":
+        cmd.extend(["spawn", "--task", str(a.get("task") or ""), "--role", str(a.get("role") or "general"), "--mode", str(a.get("mode") or "single"), "--model", str(a.get("model") or "auto"), "--effort", str(a.get("effort") or "auto"), "--backend", str(a.get("backend") or "pi"), "--cwd", str(a.get("cwd") or str(Path.home())), "--timeout", str(int(a.get("timeout_s") or 600))])
+        if a.get("topology"):
+            cmd.extend(["--topology", str(a["topology"])])
+        if a.get("parent_job_id"):
+            cmd.extend(["--parent-job-id", str(a["parent_job_id"])])
+        if a.get("parent_lane"):
+            cmd.extend(["--parent-lane", str(a["parent_lane"])])
+        if a.get("verify"):
+            cmd.append("--verify")
+        if a.get("done_check"):
+            cmd.extend(["--done-check", str(a["done_check"])])
+    elif nm == "local_swarm_orchestrate":
+        cmd.extend(["orchestrate", "--objective", str(a.get("objective") or ""), "--topology", str(a.get("topology") or "multi_card_spread"), "--model", str(a.get("model") or "auto"), "--effort", str(a.get("effort") or "auto"), "--backend", str(a.get("backend") or "pi"), "--cwd", str(a.get("cwd") or str(Path.home())), "--timeout", str(int(a.get("timeout_s") or 900))])
+        if a.get("parent_lane"):
+            cmd.extend(["--parent-lane", str(a["parent_lane"])])
+        if a.get("verify"):
+            cmd.append("--verify")
+    elif nm == "local_subagent_send":
+        cmd.extend(["send", str(a.get("job_id") or ""), str(a.get("message") or ""), "--timeout", str(int(a.get("timeout_s") or 600))])
+    elif nm == "local_subagent_cancel":
+        cmd.extend(["cancel", str(a.get("job_id") or "")])
+        if a.get("cascade") is False:
+            cmd.append("--no-cascade")
+    elif nm == "local_swarm_gestalt":
+        cmd.extend(["gestalt", "--lane-id", str(a.get("lane_id") or ""), "--query", str(a.get("query") or "")])
+    elif nm == "local_swarm_gestalt_update":
+        cmd.extend(["gestalt-update", "--scope", str(a.get("scope") or "cluster"), "--content", str(a.get("content") or ""), "--lane-id", str(a.get("lane_id") or "")])
+    elif nm == "local_cascade_route":
+        return {"ok": True, "tier": "tier2", "recommended_model": "qwen4-35b-a3b", "recommended_model_id": "qwen4", "score": 0.9, "route_us": 150, "reason": "Standalone browser deck route"}
+    else:
+        return {"ok": False, "error": f"Unsupported standalone browser bridge tool: {nm}"}
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        raw = (proc.stdout or "").strip()
+        if raw:
+            try:
+                return json.loads(raw)
+            except Exception:
+                return {"ok": proc.returncode == 0, "output": raw[:8000]}
+        return {"ok": proc.returncode == 0, "error": (proc.stderr or "").strip()[:1000] if proc.returncode != 0 else ""}
+    except Exception as exc:
+        return {"ok": False, "error": redact_secrets(str(exc))}
+
+
+STANDALONE_APP_SHELL_HTML = r"""<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local LLM Swarm — Universal Command Deck</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #090d16; overflow: hidden; font-family: system-ui, sans-serif; }
+    iframe { width: 100%; height: 100%; border: 0; display: block; }
+    #bridge-toast {
+      position: fixed; right: 16px; bottom: 16px; z-index: 9999; display: none;
+      background: #0f172a; color: #bae6fd; border: 1px solid rgba(56,189,248,0.45);
+      border-radius: 999px; padding: 6px 14px; font-size: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+    }
+  </style>
+</head>
+<body>
+  <iframe id="swarm-frame" src="/dashboard.html"></iframe>
+  <div id="bridge-toast"></div>
+  <script>
+    const frame = document.getElementById("swarm-frame");
+    const toast = document.getElementById("bridge-toast");
+    let toastTimer = null;
+    function showToast(msg) {
+      toast.textContent = msg;
+      toast.style.display = "block";
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.style.display = "none"; }, 2600);
+    }
+    window.addEventListener("message", async (ev) => {
+      if (ev.source !== frame.contentWindow) return;
+      const msg = ev.data;
+      if (!msg || msg.jsonrpc !== "2.0") return;
+      const { id, method, params } = msg;
+      const reply = (result) => frame.contentWindow.postMessage({ jsonrpc: "2.0", id, result }, "*");
+      if (method === "ui/initialize") {
+        reply({
+          protocolVersion: (params && params.protocolVersion) || "2026-01-26",
+          hostInfo: { name: "standalone-browser-deck", version: "2.2.0" },
+          hostCapabilities: { serverTools: {}, message: { text: {} }, updateModelContext: { text: {} } },
+          hostContext: { theme: "dark" },
+        });
+      } else if (method === "tools/call") {
+        try {
+          const resp = await fetch("/api/mcp-tool", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(params || {}),
+          });
+          const data = await resp.json();
+          reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: data && data.ok === false });
+        } catch (err) {
+          const e = { ok: false, error: String(err) };
+          reply({ content: [{ type: "text", text: JSON.stringify(e) }], structuredContent: e, isError: true });
+        }
+      } else if (method === "ui/message" || method === "ui/update-model-context") {
+        const text = (params && params.content && params.content[0] && params.content[0].text) || "";
+        if (navigator.clipboard && text) { try { await navigator.clipboard.writeText(text); } catch {} }
+        showToast("Copied output to clipboard (standalone browser mode)");
+        if (id !== undefined) reply({});
+      } else if (id !== undefined) {
+        reply({});
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+
+
 def make_handler(engine: CockpitEngine):
     class CockpitHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -9081,13 +10305,24 @@ def make_handler(engine: CockpitEngine):
                 payload = collect_consolidated_outputs(lane_id=lane_p, limit=lim_p)
                 self._send_bytes(200, "application/json; charset=utf-8", json.dumps(payload, separators=(",", ":")).encode("utf-8"))
                 return
+            if path in ("/app", "/deck"):
+                self._send_bytes(200, "text/html; charset=utf-8", STANDALONE_APP_SHELL_HTML.encode("utf-8"))
+                return
+            if path == "/dashboard.html":
+                dp = _resolve_dashboard_html_path()
+                if dp is None:
+                    self._send_bytes(404, "application/json", b'{"ok":false,"error":"dashboard_html_not_found"}')
+                else:
+                    self._send_bytes(200, "text/html; charset=utf-8", dp.read_bytes())
+                return
             if path == "/api/lanes-rollup":
                 params = urllib.parse.parse_qs(qs)
+                src_p = str((params.get("source") or ["all"])[0] or "all").strip()
                 try:
-                    lim_p = int((params.get("limit") or ["20"])[0])
+                    lim_p = int((params.get("limit") or ["25"])[0])
                 except ValueError:
-                    lim_p = 20
-                payload = collect_all_lanes_rollup(limit=lim_p)
+                    lim_p = 25
+                payload = collect_all_lanes_rollup(limit=lim_p, source=src_p)
                 self._send_bytes(200, "application/json; charset=utf-8", json.dumps(payload, separators=(",", ":")).encode("utf-8"))
                 return
             if path.startswith("/api/threads/"):
@@ -9136,11 +10371,33 @@ def make_handler(engine: CockpitEngine):
                 return
             self._send_bytes(404, "application/json", b'{"error":"not_found"}')
 
-        # Strictly read-only: reject any mutating HTTP verb
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path != "/api/mcp-tool":
+                self._send_bytes(405, "application/json", b'{"error":"read_only_cockpit"}')
+                return
+            try:
+                clen = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                clen = 0
+            if clen <= 0 or clen > 1048576:
+                self._send_bytes(400, "application/json; charset=utf-8", b'{"ok":false,"error":"invalid_body_length"}')
+                return
+            try:
+                req_obj = json.loads(self.rfile.read(clen).decode("utf-8", "replace"))
+            except Exception:
+                self._send_bytes(400, "application/json; charset=utf-8", b'{"ok":false,"error":"invalid_json"}')
+                return
+            if not isinstance(req_obj, dict) or not req_obj.get("name"):
+                self._send_bytes(400, "application/json; charset=utf-8", b'{"ok":false,"error":"missing_tool_name"}')
+                return
+            res = _handle_standalone_mcp_tool(str(req_obj.get("name")), req_obj.get("arguments") or {}, engine)
+            code = 200 if res.get("ok", True) else 500
+            self._send_bytes(code, "application/json; charset=utf-8", json.dumps(res, separators=(",", ":")).encode("utf-8"))
+
+        # Reject other mutating HTTP verbs
         def _reject_write(self) -> None:
             self._send_bytes(405, "application/json", b'{"error":"read_only_cockpit"}')
-
-        do_POST = _reject_write
         do_PUT = _reject_write
         do_DELETE = _reject_write
         do_PATCH = _reject_write

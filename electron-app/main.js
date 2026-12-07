@@ -1591,6 +1591,16 @@ async function handleRemoteToolFallback(name, args = {}) {
       isError: !r.ok,
     };
   }
+  if (name === "local_swarm_lanes_rollup") {
+    const src = encodeURIComponent(String(args.source || "all"));
+    const lim = encodeURIComponent(String(args.limit || 25));
+    const r = await fetchRemoteApi(`/api/lanes-rollup?source=${src}&limit=${lim}`);
+    return {
+      content: [{ type: "text", text: r.ok ? "Remote lanes roll-up" : (r.error || "Error") }],
+      structuredContent: r.data || { ok: false, lanes: [] },
+      isError: !r.ok,
+    };
+  }
   if (name === "local_swarm_outputs") {
     const lane = encodeURIComponent(String(args.lane || "all"));
     const lim = encodeURIComponent(String(args.limit || 100));

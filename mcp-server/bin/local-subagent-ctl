@@ -1,21 +1,55 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Contributors. Licensed under the Apache-2.0 License.
-"""CLI mirror for local-llm-swarm-mcp (multi-card N-GPU + recursive orchestrate mode)."""
+"""Universal CLI mirror & Mission-Control client for local-llm-swarm-mcp (works with any coding CLI or terminal)."""
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import sys
+import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 LIB_DIR = Path(os.environ.get("LOCAL_LLM_SWARM_LIB_DIR", str(Path(__file__).resolve().parent.parent)))
 if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
 import server as srv  # noqa: E402
+
+UI_BASE_DEFAULT = os.environ.get("LOCAL_SWARM_UI_BASE", "http://127.0.0.1:8791").rstrip("/")
+
+
+def _detect_parent_lane(args: argparse.Namespace) -> Optional[str]:
+    for attr in ("parent_conv_id", "parent_lane"):
+        v = getattr(args, attr, None)
+        if v:
+            return str(v).strip()
+    for env_k in (
+        "PI_SWARM_PARENT_LANE",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "GEMINI_SESSION_ID",
+        "OPENCODE_SESSION_ID",
+    ):
+        v = os.environ.get(env_k)
+        if v:
+            return v.strip()
+    return None
+
+
+def _http_get_json(url: str, timeout: float = 12.0) -> Optional[Dict[str, Any]]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
 
 
 def _print_result(res: Any, raw_json: bool = False) -> int:
@@ -30,20 +64,322 @@ def _print_result(res: Any, raw_json: bool = False) -> int:
     return 1 if getattr(res, "is_error", False) else 0
 
 
+def _cmd_lanes(args: argparse.Namespace) -> int:
+    src = (args.source or "all").strip().lower()
+    qs = urllib.parse.urlencode({"limit": args.limit, "source": src})
+    data = _http_get_json(f"{UI_BASE_DEFAULT}/api/lanes-rollup?{qs}")
+    if data is None:
+        data = srv._fetch_lanes_rollup_sync(limit=args.limit, source=src)
+    lanes = list(data.get("lanes") or [])
+    if args.active_only:
+        lanes = [ln for ln in lanes if ln.get("coord_active") or (ln.get("counts") or {}).get("active", 0) > 0]
+    if args.json:
+        out = dict(data)
+        out["lanes"] = lanes
+        out["lane_count"] = len(lanes)
+        print(json.dumps(out, indent=2))
+        return 0 if data.get("ok") else 1
+
+    print(
+        f"\n🌐 All Lanes Roll-Up ({len(lanes)} lanes · {data.get('total_agents', 0)} agents · "
+        f"{data.get('total_active', 0)} active · {data.get('total_local_tok_s', 0):.0f} local t/s)"
+    )
+    print("=" * 96)
+    for ln in lanes:
+        c = ln.get("counts") or {}
+        badge = ln.get("cli_badge") or ln.get("source") or "lane"
+        st = ln.get("status") or "idle"
+        mod = ln.get("model") or "?"
+        lid_short = str(ln.get("lane_id") or "")[:12]
+        print(
+            f"[{badge}] {ln.get('title')}  ({lid_short}) | {st} | {mod} | "
+            f"agents={c.get('total_agents', 1)} active={c.get('active', 0)} done={c.get('done', 0)} err={c.get('error', 0)}"
+        )
+        if ln.get("coord_headline"):
+            print(f"   Coord: {str(ln['coord_headline'])[:140]}")
+        for ag in (ln.get("active_agents") or [])[:4]:
+            print(
+                f"   • [{ag.get('kind')}] {str(ag.get('title'))[:40]} ({ag.get('model') or '?'}): "
+                f"{str(ag.get('latest_headline') or ag.get('status') or '')[:100]}"
+            )
+    print("")
+    return 0
+
+
+def _resolve_lane_source_and_id(lane_query: str, source_hint: str) -> tuple[str, str]:
+    q = (lane_query or "").strip()
+    src = (source_hint or "auto").strip().lower()
+    if src != "auto" and len(q) > 12:
+        return src, q
+    rollup = _http_get_json(f"{UI_BASE_DEFAULT}/api/lanes-rollup?limit=40&source=all")
+    if rollup and isinstance(rollup.get("lanes"), list):
+        for ln in rollup["lanes"]:
+            lid = str(ln.get("lane_id") or "")
+            lsrc = str(ln.get("source") or "agy")
+            if src not in ("auto", lsrc):
+                continue
+            if lid == q or lid.startswith(q) or q.lower() in str(ln.get("title") or "").lower():
+                return lsrc, lid
+    return ("agy" if src == "auto" else src), q
+
+
+def _collect_stream_events(detail: Dict[str, Any], lane_id: str) -> List[Dict[str, Any]]:
+    lr = detail.get("lane_rollup") or {}
+    th = detail.get("thread") or {}
+    events: List[Dict[str, Any]] = []
+    coord_model = str(th.get("model") or lr.get("coord_model") or "")
+    coord_label = str(th.get("title") or "Coordinator")
+    for idx, m in enumerate(detail.get("messages") or []):
+        if m.get("role") == "assistant":
+            txt = str(m.get("text") or "").strip()
+            if not txt:
+                continue
+            events.append({
+                "key": f"c:{idx}:{m.get('ts','')}",
+                "ts": str(m.get("ts") or ""),
+                "mtime": float(m.get("mtime") or 0.0),
+                "tag": "d0·COORD",
+                "agent": coord_label[:36],
+                "model": str(m.get("model") or coord_model),
+                "text": txt,
+                "kind": "coord",
+            })
+        elif m.get("role") == "system" and m.get("system_kind") == "peer_message":
+            events.append({
+                "key": f"p:{idx}:{m.get('ts','')}",
+                "ts": str(m.get("ts") or ""),
+                "mtime": float(m.get("mtime") or 0.0),
+                "tag": "PEER",
+                "agent": str(m.get("sender_label") or "Peer")[:36],
+                "model": str(m.get("sender_model") or m.get("model") or ""),
+                "text": str(m.get("text") or ""),
+                "kind": "peer",
+            })
+    for se in lr.get("subagent_events") or []:
+        events.append({
+            "key": f"s:{se.get('agent_id')}:{se.get('ts','')}:{se.get('headline','')[:24]}",
+            "ts": str(se.get("ts") or ""),
+            "mtime": float(se.get("mtime") or 0.0),
+            "tag": "d1·SUB",
+            "agent": str(se.get("agent_title") or se.get("agent_role") or "subagent")[:36],
+            "model": str(se.get("model") or ""),
+            "text": str(se.get("text") or se.get("headline") or ""),
+            "kind": "error" if se.get("is_error") else "sub",
+        })
+    for lw in detail.get("local_workers") or []:
+        txt = str(lw.get("latest_output") or lw.get("prompt_preview") or "").strip()
+        if not txt:
+            continue
+        events.append({
+            "key": f"l:{lw.get('id')}:{lw.get('status')}:{len(txt)}",
+            "ts": str(lw.get("updated_utc") or ""),
+            "mtime": float(lw.get("mtime") or 0.0),
+            "tag": f"d{lw.get('depth') or 1}·{str(lw.get('source') or 'MCP').upper()}",
+            "agent": str(lw.get("title") or lw.get("id"))[:36],
+            "model": str(lw.get("model") or ""),
+            "text": txt,
+            "kind": "local",
+        })
+    for bp in detail.get("swarm_board") or []:
+        events.append({
+            "key": f"b:{bp.get('seq')}",
+            "ts": str(bp.get("ts") or ""),
+            "mtime": float(bp.get("mtime") or 0.0),
+            "tag": f"BOARD #{bp.get('seq')}",
+            "agent": f"@{bp.get('agent')}",
+            "model": str(bp.get("model") or ""),
+            "text": str(bp.get("text") or ""),
+            "kind": "board",
+        })
+    events.sort(key=lambda e: e["mtime"])
+    return events
+
+
+def _cmd_stream(args: argparse.Namespace) -> int:
+    src, lid = _resolve_lane_source_and_id(args.lane_id, args.source)
+    seen_keys: set[str] = set()
+    first = True
+    while True:
+        qs = urllib.parse.urlencode({"limit": max(40, args.limit)})
+        detail = _http_get_json(f"{UI_BASE_DEFAULT}/api/threads/{urllib.parse.quote(src)}/{urllib.parse.quote(lid)}?{qs}")
+        if detail is None:
+            detail = srv._fetch_thread_detail_sync(src, lid, max(40, args.limit))
+        if not detail.get("ok"):
+            print(json.dumps(detail, indent=2) if args.json else f"Error: {detail.get('error') or 'not_found'} ({src}/{lid})", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(detail, indent=2))
+            return 0
+        lr = detail.get("lane_rollup") or {}
+        th = detail.get("thread") or {}
+        events = _collect_stream_events(detail, lid)
+        if args.filter == "errors":
+            events = [e for e in events if e["kind"] == "error"]
+        elif args.filter == "local":
+            events = [e for e in events if e["kind"] == "local"]
+        elif args.filter == "board":
+            events = [e for e in events if e["kind"] == "board"]
+        if first:
+            print(
+                f"\n⚡ Unified Lane Stream: [{src.upper()}] {th.get('title') or lid} ({lid[:12]}) | "
+                f"agents={lr.get('total_agents', 1)} active={lr.get('active_count', 0)} err={lr.get('error_count', 0)}"
+            )
+            print("=" * 96)
+            to_show = events[-args.limit :]
+            first = False
+        else:
+            to_show = [e for e in events if e["key"] not in seen_keys]
+        for ev in to_show:
+            seen_keys.add(ev["key"])
+            snippet = " ".join(ev["text"].splitlines())[:240]
+            print(f"[{ev['tag']}] {ev['agent']} ({ev['model'] or '?'}) · {ev['ts'][:19]}\n  {snippet}")
+        if not args.follow:
+            break
+        time.sleep(max(0.8, args.interval))
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    base = f"http://{args.host}:{args.port}"
+    app_url = f"{base}/app"
+    cockpit_url = f"{base}/"
+    hz = _http_get_json(f"{base}/healthz", timeout=2.0)
+    up = bool(hz and hz.get("ok"))
+    info = {
+        "ok": True,
+        "running": up,
+        "command_deck_url": app_url,
+        "cockpit_url": cockpit_url,
+        "ssh_tunnel": f"ssh -N -L {args.port}:127.0.0.1:{args.port} <user>@<host>",
+    }
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(f"Standalone Command Deck (no AGY App needed): {app_url}")
+        print(f"Telemetry Cockpit: {cockpit_url} (status: {'UP' if up else 'OFFLINE — start viewer-server/local-swarm-ui serve'})")
+        print(f"Over SSH: {info['ssh_tunnel']}")
+    if args.open:
+        opener = shutil.which("xdg-open") or shutil.which("open")
+        if opener:
+            subprocess.Popen([opener, app_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
+def _backup_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        bak = path.with_name(f"{path.name}.bak.{int(time.time())}")
+        bak.write_text(path.read_text("utf-8", "replace"), "utf-8")
+    path.write_text(content, "utf-8")
+
+
+def _cmd_setup_cli(args: argparse.Namespace) -> int:
+    mcp_bin = str(shutil.which("local-llm-swarm-mcp") or (Path.home() / ".local" / "bin" / "local-llm-swarm-mcp"))
+    ctl_bin = str(Path(__file__).resolve())
+    bridge_ts = str(Path(__file__).resolve().parent.parent.parent / "pi-extension" / "local-fleet-bridge.ts")
+    if not Path(bridge_ts).is_file():
+        alt = Path.home() / ".agents" / "extensions" / "local-fleet-bridge.ts"
+        if alt.is_file():
+            bridge_ts = str(alt)
+
+    targets = ["claude", "codex", "gemini", "agy", "cursor", "opencode", "pi"] if args.target == "all" else [args.target]
+    snippets: Dict[str, Any] = {
+        "claude": {
+            "config_path": str(Path.home() / ".claude.json"),
+            "command": f"claude mcp add -s user local-llm-swarm -- {mcp_bin}",
+            "json_patch": {"mcpServers": {"local-llm-swarm": {"command": mcp_bin, "args": []}}},
+        },
+        "codex": {
+            "config_path": str(Path.home() / ".codex" / "config.toml"),
+            "toml_block": f'\n[mcp_servers.local-llm-swarm]\ncommand = "{mcp_bin}"\nargs = []\n',
+        },
+        "gemini": {
+            "config_path": str(Path.home() / ".gemini" / "settings.json"),
+            "json_patch": {"mcpServers": {"local-llm-swarm": {"command": mcp_bin, "args": []}}},
+        },
+        "agy": {
+            "config_path": str(Path.home() / ".gemini" / "config" / "mcp_config.json"),
+            "json_patch": {"mcpServers": {"local-llm-swarm": {"command": mcp_bin, "args": [], "timeout": 360000}}},
+        },
+        "cursor": {
+            "config_path": str(Path.home() / ".cursor" / "mcp.json"),
+            "json_patch": {"mcpServers": {"local-llm-swarm": {"command": mcp_bin, "args": []}}},
+        },
+        "opencode": {
+            "config_path": str(Path.home() / ".config" / "opencode" / "opencode.json"),
+            "json_patch": {"mcp": {"local-llm-swarm": {"type": "local", "command": [mcp_bin]}}},
+        },
+        "pi": {
+            "command": f"pi -e {bridge_ts}  # or use {ctl_bin} spawn|orchestrate|lanes|stream",
+        },
+    }
+
+    results: List[Dict[str, Any]] = []
+    for tgt in targets:
+        spec = dict(snippets[tgt])
+        spec["target"] = tgt
+        spec["applied"] = False
+        if args.apply and "config_path" in spec:
+            cfg_p = Path(spec["config_path"])
+            if tgt == "codex":
+                existing = cfg_p.read_text("utf-8", "replace") if cfg_p.is_file() else ""
+                if "[mcp_servers.local-llm-swarm]" not in existing:
+                    _backup_write(cfg_p, existing.rstrip() + "\n" + spec["toml_block"])
+                    spec["applied"] = True
+                else:
+                    spec["note"] = "already_configured"
+            else:
+                cur_obj: Dict[str, Any] = {}
+                if cfg_p.is_file():
+                    cur_obj = json.loads(cfg_p.read_text("utf-8", "replace") or "{}")
+                top_k = "mcp" if tgt == "opencode" else "mcpServers"
+                cur_obj.setdefault(top_k, {})
+                cur_obj[top_k]["local-llm-swarm"] = spec["json_patch"][top_k]["local-llm-swarm"]
+                _backup_write(cfg_p, json.dumps(cur_obj, indent=2) + "\n")
+                spec["applied"] = True
+        results.append(spec)
+
+    if args.json:
+        print(json.dumps({"ok": True, "dry_run": not args.apply, "configs": results}, indent=2))
+        return 0
+
+    mode_lbl = "APPLIED (with .bak backups)" if args.apply else "DRY-RUN PREVIEW (pass --apply to write config files)"
+    print(f"\nUniversal CLI Setup — {mode_lbl}")
+    print("=" * 80)
+    for r in results:
+        print(f"\n[{r['target'].upper()}]")
+        if "command" in r:
+            print(f"  Command: {r['command']}")
+        if "config_path" in r:
+            print(f"  Config:  {r['config_path']} (applied={r['applied']})")
+        if "toml_block" in r:
+            print(r["toml_block"].strip())
+        elif "json_patch" in r:
+            print(json.dumps(r["json_patch"], indent=2))
+    print("")
+    return 0
+
+
 async def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "models":
         res = await srv.local_models(timeout_s=args.timeout)
         return _print_result(res, args.json)
 
+    if args.cmd == "lanes":
+        return await asyncio.to_thread(_cmd_lanes, args)
+
+    if args.cmd == "stream":
+        return await asyncio.to_thread(_cmd_stream, args)
+
+    if args.cmd == "ui":
+        return await asyncio.to_thread(_cmd_ui, args)
+
+    if args.cmd == "setup-cli":
+        return await asyncio.to_thread(_cmd_setup_cli, args)
+
     if args.cmd == "spawn":
         files: List[str] = list(args.file or [])
-        parent_lane = (
-            args.parent_conv_id
-            or args.parent_lane
-            or os.environ.get("PI_SWARM_PARENT_LANE")
-            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-            or None
-        )
+        parent_lane = _detect_parent_lane(args)
         parent_job_id = args.parent_job_id or os.environ.get("PI_SWARM_PARENT_JOB_ID") or None
         res = await srv.local_subagent_spawn(
             task=args.task,
@@ -73,13 +409,7 @@ async def _dispatch(args: argparse.Namespace) -> int:
 
     if args.cmd == "orchestrate":
         files = list(args.file or [])
-        parent_lane = (
-            args.parent_conv_id
-            or args.parent_lane
-            or os.environ.get("PI_SWARM_PARENT_LANE")
-            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-            or None
-        )
+        parent_lane = _detect_parent_lane(args)
         res = await srv.local_swarm_orchestrate(
             objective=args.objective,
             cwd=args.cwd or str(Path.cwd()),
@@ -103,13 +433,7 @@ async def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "fanout":
         raw = Path(args.tasks_json).read_text(encoding="utf-8") if Path(args.tasks_json).is_file() else args.tasks_json
         tasks = json.loads(raw)
-        parent_lane = (
-            args.parent_conv_id
-            or args.parent_lane
-            or os.environ.get("PI_SWARM_PARENT_LANE")
-            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-            or None
-        )
+        parent_lane = _detect_parent_lane(args)
         parent_job_id = args.parent_job_id or os.environ.get("PI_SWARM_PARENT_JOB_ID") or None
         res = await srv.local_subagent_fanout(
             tasks=tasks,
@@ -156,17 +480,17 @@ async def _dispatch(args: argparse.Namespace) -> int:
         return _print_result(res, args.json)
 
     if args.cmd == "gestalt":
-        lane_id = args.lane_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
+        lane_id = args.lane_id or _detect_parent_lane(args) or ""
         res = await srv.local_swarm_gestalt(lane_id=lane_id, query=args.query)
         return _print_result(res, args.json)
 
     if args.cmd == "gestalt-update":
-        lane_id = args.lane_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or ""
+        lane_id = args.lane_id or _detect_parent_lane(args) or ""
         res = await srv.local_swarm_gestalt_update(scope=args.scope, content=args.content, lane_id=lane_id)
         return _print_result(res, args.json)
 
     if args.cmd == "completions":
-        p = getattr(srv, "COMPLETIONS_LOG_PATH", Path(str(Path.home() / ".local" / "state" / "local-llm-swarm" / "completions.jsonl")))
+        p = getattr(srv, "COMPLETIONS_LOG_PATH", Path.home() / ".local" / "state" / "local-llm-swarm" / "completions.jsonl")
         if not p.is_file():
             print("[]" if args.json else "(no completions yet)")
             return 0
@@ -187,12 +511,34 @@ async def _dispatch(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="CLI mirror for local-llm-swarm-mcp multi-card async subagents")
+    ap = argparse.ArgumentParser(description="Universal CLI mirror & Mission Control for local-llm-swarm-mcp")
     ap.add_argument("--json", action="store_true", help="Print structured JSON output")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     pm = sub.add_parser("models", help="Show live local LLM engine telemetry across all N cards")
     pm.add_argument("--timeout", type=float, default=1.0)
+
+    pl = sub.add_parser("lanes", help="Executive roll-up across ALL active CLIs (AGY, Claude, Codex, Gemini, MCP, Pi)")
+    pl.add_argument("--source", default="all", choices=["all", "agy", "claude", "codex", "gemini", "mcp", "pi"])
+    pl.add_argument("--active-only", action="store_true", default=False)
+    pl.add_argument("--limit", type=int, default=20)
+
+    pstr = sub.add_parser("stream", help="Unified interleaved stream for any lane across Coordinator + Subagents + Local Workers")
+    pstr.add_argument("lane_id", help="Full ID, 8+ char prefix, or title substring")
+    pstr.add_argument("--source", default="auto", choices=["auto", "agy", "claude", "codex", "gemini", "mcp", "pi"])
+    pstr.add_argument("--filter", default="all", choices=["all", "errors", "local", "board"])
+    pstr.add_argument("--limit", type=int, default=25)
+    pstr.add_argument("--follow", "-f", action="store_true", default=False)
+    pstr.add_argument("--interval", type=float, default=2.5)
+
+    pui = sub.add_parser("ui", help="Print (or open) the standalone Browser Command Deck URL (/app)")
+    pui.add_argument("--host", default="127.0.0.1")
+    pui.add_argument("--port", type=int, default=8791)
+    pui.add_argument("--open", action="store_true", default=False)
+
+    psup = sub.add_parser("setup-cli", help="Print or install MCP/extension config for Claude, Codex, Gemini, AGY, Cursor, OpenCode, or Pi")
+    psup.add_argument("target", choices=["claude", "codex", "gemini", "agy", "cursor", "opencode", "pi", "all"])
+    psup.add_argument("--apply", action="store_true", default=False, help="Actually write config file (with .bak backup); defaults to dry-run")
 
     topo_choices = ["", "qwen4_primary", "cooperative_dual", "multi_card_spread", "hybrid_external"]
     topo_help = "Topology: qwen4_primary | cooperative_dual | multi_card_spread (proportional N-card spread) | hybrid_external"

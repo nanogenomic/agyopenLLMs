@@ -309,6 +309,7 @@ interface LaneRollup {
 interface AllLaneRollupEntry {
   lane_id: string;
   source: string;
+  cli_badge?: string;
   title: string;
   status: string;
   coord_active?: boolean;
@@ -340,6 +341,7 @@ interface AllLanesRollupResponse {
   total_agents: number;
   total_active: number;
   total_local_tok_s: number;
+  source_counts?: Record<string, number>;
   lanes: AllLaneRollupEntry[];
   updated_utc?: string;
 }
@@ -455,7 +457,7 @@ type AppView = "workspace" | "fleet" | "gestalt";
 type RightSelection = "lanes_rollup" | "consolidated" | "new_chat" | "thread";
 type DetailViewMode = "lane_stream" | "unified" | "consolidated" | "swarm_board" | "trace";
 type LaneStreamFilter = "all" | "active" | "results" | "errors" | "local" | "board";
-type AllLanesFilter = "all" | "active" | "errors";
+type AllLanesFilter = "all" | "active" | "errors" | "agy" | "claude" | "codex" | "local";
 type SidebarFilter = "all" | "active" | "swarms" | "local";
 type AutoStreamMode = "off" | "attach" | "send";
 
@@ -556,13 +558,19 @@ function shortModelName(m?: string): string {
   }
   if (low.includes("gemini-4-argon")) return "Gemini 4 Argon";
   if (low.includes("gemini-4-carbon")) return "Gemini 4 Carbon";
-  if (low.includes("claude-opus-5-5")) {
+  if (low.includes("claude-fable")) return "Claude Fable";
+  if (low.includes("claude-opus-5-5") || low.includes("claude-opus")) {
     const eff = low.includes("high") ? " (High)" : low.includes("medium") ? " (Med)" : low.includes("low") ? " (Low)" : "";
-    return `Claude Opus 5.5${eff}`;
+    return `Claude Opus${eff}`;
   }
-  if (low.includes("claude-sonnet-5-5")) return "Claude Sonnet 5.5";
+  if (low.includes("claude-sonnet")) return "Claude Sonnet";
+  if (low.includes("claude-haiku")) return "Claude Haiku";
   if (low.includes("gpt-6.2-astra") || low.includes("gpt-6-2-astra")) return "GPT-6.2 Astra";
   if (low.includes("gpt-6.2-sol")) return "GPT-6.2 Sol";
+  if (low.includes("gpt-5")) return m.length > 22 ? m.slice(0, 21) : m;
+  if (low === "claude-code" || low === "claude") return "Claude Code";
+  if (low === "codex") return "Codex CLI";
+  if (low === "gemini-cli") return "Gemini CLI";
   if (low === "agy-app") return "AGY App";
   if (low.startsWith("model_placeholder_")) {
     const tag = m.slice("MODEL_PLACEHOLDER_".length).trim();
@@ -1033,7 +1041,7 @@ async function loadAllLanesRollup(silent = true): Promise<void> {
   if (legacyMode) return;
   if (!silent) allLanesLoading = true;
   try {
-    const res = await callToolBounded("local_swarm_lanes_rollup", { limit: 20 });
+    const res = await callToolBounded("local_swarm_lanes_rollup", { limit: 28, source: "all" });
     const sc = res?.structuredContent as AllLanesRollupResponse | undefined;
     if (sc && Array.isArray(sc.lanes)) {
       allLanesRollup = sc;
@@ -1440,6 +1448,12 @@ function selectThread(source: string, threadId: string, initialMode?: DetailView
       agyRow &&
       ((agyRow.agy_subagents_total || 0) > 0 || (agyRow.child_count || 0) > 0 || (agyRow.swarm_board_count || 0) > 0);
     detailViewMode = hasSwarmKids ? "lane_stream" : "unified";
+  } else if (source === "claude" || source === "codex" || source === "gemini") {
+    const hasKids = threadsList.some((t) => t.agy_lane_id === threadId || t.parent_conv_id === threadId);
+    detailViewMode = hasKids ? "lane_stream" : "unified";
+  } else if (source === "mcp") {
+    const hasKids = threadsList.some((t) => t.parent_job_id === threadId);
+    detailViewMode = hasKids ? "lane_stream" : "unified";
   } else {
     detailViewMode = "unified";
   }
@@ -2279,6 +2293,7 @@ function renderRightHeader(): void {
   }
 
   const isAgy = selectedSource === "agy";
+  const hasRollup = isAgy || Boolean(selectedDetail?.lane_rollup) || selectedSource === "claude" || selectedSource === "codex" || selectedSource === "gemini" || selectedSource === "mcp";
   const lrCount =
     selectedDetail?.lane_rollup?.total_agents ??
     (1 + (selectedDetail?.agy_subagents?.length || 0) + (selectedDetail?.local_workers?.length || 0));
@@ -2287,7 +2302,7 @@ function renderRightHeader(): void {
       ? `
       <div class="view-pills">
         ${
-          isAgy
+          hasRollup
             ? `<button type="button" class="view-pill ${detailViewMode === "lane_stream" ? "is-active" : ""}" data-view-mode="lane_stream">⚡ Lane Stream${lrCount > 1 ? ` (${lrCount})` : ""}</button>`
             : ""
         }
@@ -2916,8 +2931,17 @@ function renderAllLanesRollupHtml(): string {
   const lanes = data.lanes.filter((ln) => {
     if (allLanesFilter === "active") return ln.coord_active || ln.counts.active > 0;
     if (allLanesFilter === "errors") return ln.counts.error > 0;
+    if (allLanesFilter === "agy") return ln.source === "agy";
+    if (allLanesFilter === "claude") return ln.source === "claude";
+    if (allLanesFilter === "codex") return ln.source === "codex";
+    if (allLanesFilter === "local") return ln.source === "mcp" || ln.source === "pi" || ln.source === "gemini";
     return true;
   });
+
+  const cntAgy = data.lanes.filter((l) => l.source === "agy").length;
+  const cntCl = data.lanes.filter((l) => l.source === "claude").length;
+  const cntCx = data.lanes.filter((l) => l.source === "codex").length;
+  const cntLoc = data.lanes.filter((l) => l.source === "mcp" || l.source === "pi" || l.source === "gemini").length;
 
   const filterBar = `
     <div class="lr-topbar">
@@ -2927,10 +2951,14 @@ function renderAllLanesRollupHtml(): string {
         <span class="lr-kpi is-green"><strong>${data.total_active}</strong> Active</span>
         ${data.total_local_tok_s > 0 ? `<span class="lr-kpi is-cyan"><strong>⚡ ${data.total_local_tok_s.toFixed(0)}</strong> Local t/s</span>` : ""}
       </div>
-      <div class="view-pills">
-        <button type="button" class="view-pill ${allLanesFilter === "all" ? "is-active" : ""}" data-all-lanes-filter="all">All Lanes (${data.lanes.length})</button>
+      <div class="view-pills" style="flex-wrap:wrap">
+        <button type="button" class="view-pill ${allLanesFilter === "all" ? "is-active" : ""}" data-all-lanes-filter="all">All (${data.lanes.length})</button>
         <button type="button" class="view-pill ${allLanesFilter === "active" ? "is-active" : ""}" data-all-lanes-filter="active">⚡ Active (${data.lanes.filter((l) => l.coord_active || l.counts.active > 0).length})</button>
-        <button type="button" class="view-pill ${allLanesFilter === "errors" ? "is-active" : ""}" data-all-lanes-filter="errors">✖ Errors (${data.lanes.filter((l) => l.counts.error > 0).length})</button>
+        <button type="button" class="view-pill ${allLanesFilter === "errors" ? "is-active" : ""}" data-all-lanes-filter="errors">✖ Err (${data.lanes.filter((l) => l.counts.error > 0).length})</button>
+        ${cntAgy > 0 ? `<button type="button" class="view-pill ${allLanesFilter === "agy" ? "is-active" : ""}" data-all-lanes-filter="agy">AGY (${cntAgy})</button>` : ""}
+        ${cntCl > 0 ? `<button type="button" class="view-pill ${allLanesFilter === "claude" ? "is-active" : ""}" data-all-lanes-filter="claude">Claude (${cntCl})</button>` : ""}
+        ${cntCx > 0 ? `<button type="button" class="view-pill ${allLanesFilter === "codex" ? "is-active" : ""}" data-all-lanes-filter="codex">Codex (${cntCx})</button>` : ""}
+        ${cntLoc > 0 ? `<button type="button" class="view-pill ${allLanesFilter === "local" ? "is-active" : ""}" data-all-lanes-filter="local">MCP/Pi (${cntLoc})</button>` : ""}
         <button type="button" class="btn btn-sm" id="btn-refresh-lanes-rollup" title="Refresh all lanes">↻</button>
       </div>
     </div>`;
@@ -2961,12 +2989,15 @@ function renderAllLanesRollupHtml(): string {
         .slice(0, 4)
         .map(([lbl, cnt]) => `<span class="chip chip-model">${cnt}× ${esc(lbl)}</span>`)
         .join("");
+      const cliBadge = ln.cli_badge || (ln.source === "claude" ? "Claude Code" : ln.source === "codex" ? "Codex CLI" : ln.source === "mcp" ? "MCP Swarm" : ln.source.toUpperCase());
+      const badgeCls = ln.source === "claude" ? "is-claude" : ln.source === "codex" ? "is-codex" : ln.source === "mcp" || ln.source === "pi" ? "is-localcli" : "is-agy";
       return `
         <div class="lr-lane-card ${c.active > 0 || ln.coord_active ? "is-live" : ""}">
           <div class="lr-lane-head">
             <div class="lr-lane-title-wrap">
               ${threadStatusPill(ln.status)}
-              <button type="button" class="lr-lane-title-btn" data-open-lane-stream="${esc(ln.lane_id)}" title="Open Unified Lane Stream for all conversations in this lane">
+              <span class="lr-cli-badge ${badgeCls}">${esc(cliBadge)}</span>
+              <button type="button" class="lr-lane-title-btn" data-open-lane-stream="${esc(ln.lane_id)}" data-open-lane-src="${esc(ln.source || "agy")}" title="Open Unified Lane Stream for this lane">
                 ${esc(ln.title)}
               </button>
               ${ln.model && ln.model !== "agy-app" ? `<span class="chip chip-model" title="${esc(ln.model)}">${esc(shortModelName(ln.model))}</span>` : ""}
@@ -2974,8 +3005,8 @@ function renderAllLanesRollupHtml(): string {
               ${age ? `<span class="mono" style="font-size:11px;color:var(--fg-muted)">${esc(age)}</span>` : ""}
             </div>
             <div class="lr-lane-head-actions">
-              <button type="button" class="btn btn-sm btn-primary" data-open-lane-stream="${esc(ln.lane_id)}">⚡ Lane Stream (${c.total_agents})</button>
-              <button type="button" class="btn btn-sm" data-jump-src="agy" data-jump-id="${esc(ln.lane_id)}">Chat</button>
+              <button type="button" class="btn btn-sm btn-primary" data-open-lane-stream="${esc(ln.lane_id)}" data-open-lane-src="${esc(ln.source || "agy")}">⚡ Lane Stream (${c.total_agents})</button>
+              <button type="button" class="btn btn-sm" data-jump-src="${esc(ln.source || "agy")}" data-jump-id="${esc(ln.lane_id)}">Chat</button>
             </div>
           </div>
           ${
@@ -3004,7 +3035,7 @@ function renderAllLanesRollupHtml(): string {
                    ${shownAgents.map((a) => renderRollupAgentRow(a, `all:${ln.lane_id}`, false)).join("")}
                    ${
                      hiddenCount > 0
-                       ? `<button type="button" class="lr-more-btn" data-open-lane-stream="${esc(ln.lane_id)}">+ ${hiddenCount} more agents in this lane — open ⚡ Lane Stream →</button>`
+                       ? `<button type="button" class="lr-more-btn" data-open-lane-stream="${esc(ln.lane_id)}" data-open-lane-src="${esc(ln.source || "agy")}">+ ${hiddenCount} more agents in this lane — open ⚡ Lane Stream →</button>`
                        : ""
                    }
                  </div>`
@@ -3412,7 +3443,7 @@ function renderRightStream(forceScrollBottom = false): void {
     if (!legacyMode && (!selectedDetail || selectedDetail.id !== selectedThreadId)) {
       html = `<div class="empty-state">Loading conversation turns…</div>`;
       newKey = `loading:${selectedThreadId}`;
-    } else if (detailViewMode === "lane_stream" && selectedSource === "agy") {
+    } else if (detailViewMode === "lane_stream" && (selectedSource === "agy" || selectedDetail?.lane_rollup || selectedSource === "claude" || selectedSource === "codex" || selectedSource === "gemini" || selectedSource === "mcp")) {
       const lr = selectedDetail?.lane_rollup;
       const ls = selectedDetail?.live_stream;
       const aws = selectedDetail?.active_worker_streams || [];
@@ -3487,7 +3518,7 @@ function renderRightStream(forceScrollBottom = false): void {
 
       const renderedChunks: string[] = [];
       const lrBanner = selectedDetail?.lane_rollup;
-      if (selectedSource === "agy" && lrBanner && lrBanner.total_agents > 1 && detailViewMode === "unified") {
+      if (lrBanner && lrBanner.total_agents > 1 && detailViewMode === "unified") {
         renderedChunks.push(`
           <div class="lr-pulse-banner">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
@@ -4361,9 +4392,10 @@ function bindGlobalEvents(): void {
     const openLaneStreamBtn = target.closest("[data-open-lane-stream]") as HTMLElement | null;
     if (openLaneStreamBtn) {
       const lid = openLaneStreamBtn.getAttribute("data-open-lane-stream") || "";
+      const lsrc = openLaneStreamBtn.getAttribute("data-open-lane-src") || "agy";
       if (lid) {
-        userCollapsedAgy.delete(lid);
-        selectThread("agy", lid, "lane_stream");
+        if (lsrc === "agy") userCollapsedAgy.delete(lid);
+        selectThread(lsrc, lid, "lane_stream");
       }
       return;
     }

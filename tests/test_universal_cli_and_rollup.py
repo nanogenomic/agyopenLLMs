@@ -1,0 +1,205 @@
+"""Tests for universal multi-CLI collectors, All-Lanes Roll-Up, /app deck, and setup-cli."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_viewer_module():
+    path = REPO_ROOT / "viewer-server" / "local-swarm-ui"
+    loader = importlib.machinery.SourceFileLoader("local_swarm_ui_mod", str(path))
+    spec = importlib.util.spec_from_loader("local_swarm_ui_mod", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["local_swarm_ui_mod"] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def test_claude_and_codex_collectors_and_parsers(tmp_path: Path, monkeypatch):
+    v = _load_viewer_module()
+
+    # 1. Synthetic Claude Code session JSONL
+    claude_dir = tmp_path / "claude_projects" / "-tmp-demo-proj"
+    claude_dir.mkdir(parents=True)
+    c_file = claude_dir / "11111111-2222-3333-4444-555555555555.jsonl"
+    c_rows = [
+        {
+            "type": "user",
+            "sessionId": "11111111-2222-3333-4444-555555555555",
+            "cwd": "/tmp/demo-proj",
+            "timestamp": "2026-12-07T07:00:00Z",
+            "message": {"role": "user", "content": "Inspect tokenizer Edge Case #42 and fix tests."},
+        },
+        {
+            "type": "assistant",
+            "sessionId": "11111111-2222-3333-4444-555555555555",
+            "cwd": "/tmp/demo-proj",
+            "timestamp": "2026-12-07T07:01:00Z",
+            "message": {
+                "model": "claude-opus-4-6",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Checking boundary conditions."},
+                    {"type": "text", "text": "Fixed edge case in tokenizer.py and verified 12/12 pytest passing.\nBearer secret_tok_should_be_redacted"},
+                ],
+            },
+        },
+    ]
+    c_file.write_text("\n".join(json.dumps(r) for r in c_rows) + "\n", encoding="utf-8")
+    monkeypatch.setattr(v, "CLAUDE_PROJECTS_DIR", tmp_path / "claude_projects")
+
+    c_threads = v._collect_claude_threads(limit=10)
+    assert len(c_threads) == 1
+    assert c_threads[0]["source"] == "claude"
+    assert c_threads[0]["model"] == "claude-opus-4-6"
+    assert "Inspect tokenizer Edge Case #42" in c_threads[0]["title"]
+    assert "secret_tok_should_be_redacted" not in c_threads[0]["latest_output"]
+
+    c_meta, c_msgs = v._parse_claude_jsonl(c_file, max_messages=50)
+    assert c_meta["session_id"] == "11111111-2222-3333-4444-555555555555"
+    assert len(c_msgs) == 2
+    assert c_msgs[1]["role"] == "assistant"
+    assert "secret_tok_should_be_redacted" not in c_msgs[1]["text"]
+
+    # 2. Synthetic Codex CLI session JSONL under YYYY/MM/DD/rollout-*.jsonl
+    codex_day = tmp_path / "codex_sessions" / "2026" / "12" / "07"
+    codex_day.mkdir(parents=True)
+    x_file = codex_day / "rollout-2026-12-07T07-05-00-aaaa-bbbb.jsonl"
+    x_rows = [
+        {"type": "session_meta", "timestamp": "2026-12-07T07:05:00Z", "payload": {"id": "codex-thread-99", "cwd": "/tmp/demo-codex"}},
+        {"type": "turn_context", "timestamp": "2026-12-07T07:05:01Z", "payload": {"cwd": "/tmp/demo-codex", "model": "gpt-5.2-codex"}},
+        {"type": "response_item", "timestamp": "2026-12-07T07:05:02Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Audit async queue locking in scheduler.py"}]}},
+        {"type": "response_item", "timestamp": "2026-12-07T07:05:10Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Verified fcntl lock coverage and added regression test."}]}},
+    ]
+    x_file.write_text("\n".join(json.dumps(r) for r in x_rows) + "\n", encoding="utf-8")
+    monkeypatch.setattr(v, "CODEX_SESSIONS_DIR", tmp_path / "codex_sessions")
+
+    x_threads = v._collect_codex_threads(limit=10)
+    assert len(x_threads) == 1
+    assert x_threads[0]["source"] == "codex"
+    assert x_threads[0]["id"] == "codex-thread-99"
+    assert x_threads[0]["model"] == "gpt-5.2-codex"
+    x_meta, x_msgs = v._parse_codex_jsonl(x_file, max_messages=50)
+    assert len(x_msgs) == 2
+    assert x_msgs[1]["model"] == "gpt-5.2-codex"
+
+
+def test_multicli_all_lanes_rollup_and_standalone_app(tmp_path: Path, monkeypatch):
+    v = _load_viewer_module()
+    v._THREADS_LIST_CACHE.clear()
+    v._ALL_LANES_ROLLUP_CACHE.clear()
+
+    # Empty real AGY/Claude/Codex/Gemini dirs except synthetic MCP orchestrator root + child
+    monkeypatch.setattr(v, "CLAUDE_PROJECTS_DIR", tmp_path / "no_claude")
+    monkeypatch.setattr(v, "CODEX_SESSIONS_DIR", tmp_path / "no_codex")
+    monkeypatch.setattr(v, "GEMINI_CLI_TMP_DIR", tmp_path / "no_gem")
+    monkeypatch.setattr(v, "AGY_BRAIN_DIR", tmp_path / "no_agy")
+    monkeypatch.setattr(v, "_load_agy_summaries", lambda: ({}, {}))
+    monkeypatch.setattr(v, "_read_handoffs", lambda: [])
+    monkeypatch.setattr(v, "_read_local_tmux_sessions", lambda capture_lines=0: [])
+    monkeypatch.setattr(v, "PI_SESSIONS_DIR", tmp_path / "no_pi")
+    monkeypatch.setattr(v, "OMP_SESSIONS_DIR", tmp_path / "no_omp")
+
+    # Add synthetic Claude session linked with an MCP child worker
+    cdir = tmp_path / "no_claude" / "proj"
+    cdir.mkdir(parents=True)
+    cf = cdir / "cl-parent-0001.jsonl"
+    cf.write_text(
+        "\n".join([
+            json.dumps({"type": "user", "sessionId": "cl-parent-0001", "cwd": "/tmp/p", "message": {"role": "user", "content": "Refactor multi-card router module and split request queue helpers cleanly."}}),
+            json.dumps({"type": "assistant", "sessionId": "cl-parent-0001", "cwd": "/tmp/p", "message": {"model": "claude-sonnet-4", "role": "assistant", "content": [{"type": "text", "text": "Spawning parallel local worker subagent on GPU1 to implement and verify router helper changes across test suite."}]}}),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    jobs_doc = [
+        {
+            "job_id": "sub-root-orch",
+            "mode": "orchestrate",
+            "role": "orchestrator",
+            "backend": "pi",
+            "model": "qwen4",
+            "status": "done",
+            "started_at": "2026-12-07T07:00:00Z",
+            "finished_at": "2026-12-07T07:01:00Z",
+            "task_preview": "Standalone MCP orchestrator root",
+            "answer": "All waves finished clean.",
+        },
+        {
+            "job_id": "sub-child-01",
+            "parent_job_id": "sub-root-orch",
+            "role": "verifier",
+            "backend": "pi",
+            "model": "qwen4",
+            "status": "done",
+            "started_at": "2026-12-07T07:00:10Z",
+            "finished_at": "2026-12-07T07:00:50Z",
+            "task_preview": "Run pytest",
+            "answer": "13/13 passed",
+        },
+        {
+            "job_id": "sub-claude-child",
+            "parent_conv_id": "cl-parent-0001",
+            "role": "implementer",
+            "backend": "pi",
+            "model": "qwen4",
+            "status": "done",
+            "started_at": "2026-12-07T07:02:00Z",
+            "finished_at": "2026-12-07T07:02:20Z",
+            "task_preview": "Implement router helper",
+            "answer": "Done.",
+        },
+    ]
+    monkeypatch.setattr(v, "_load_mcp_jobs_merged", lambda: jobs_doc)
+
+    rollup = v.collect_all_lanes_rollup(limit=20, source="all")
+    assert rollup["ok"] is True
+    by_id = {ln["lane_id"]: ln for ln in rollup["lanes"]}
+    assert "cl-parent-0001" in by_id
+    assert by_id["cl-parent-0001"]["cli_badge"] == "Claude Code"
+    assert by_id["cl-parent-0001"]["counts"]["local_workers"] == 1
+    assert "sub-root-orch" in by_id
+    assert by_id["sub-root-orch"]["cli_badge"] == "MCP Swarm"
+    assert by_id["sub-root-orch"]["counts"]["local_workers"] == 1
+
+    # Source filter check
+    cl_only = v.collect_all_lanes_rollup(limit=20, source="claude")
+    assert len(cl_only["lanes"]) == 1
+    assert cl_only["lanes"][0]["source"] == "claude"
+
+    # Thread detail lane_rollup check for both claude & mcp
+    code, c_det = v.collect_thread_detail("claude", "cl-parent-0001", max_messages=50)
+    assert code == 200 and c_det["ok"] is True
+    assert c_det["lane_rollup"]["total_agents"] == 2
+
+    # Standalone browser bridge dispatch check
+    assert 'src="/dashboard.html"' in v.STANDALONE_APP_SHELL_HTML
+    assert "/api/mcp-tool" in v.STANDALONE_APP_SHELL_HTML
+    eng_mock = types.SimpleNamespace(get_state=lambda: {"engines": [{"id": "gpu1-qwen4", "endpoint": "http://127.0.0.1:8014", "up": True, "decode_tokps": 240.0, "running_reqs": 2, "context_len": 1048576, "kv_gpu_tokens": 1000000, "kv_used_tokens": 100000}]})
+    m_res = v._handle_standalone_mcp_tool("local_models", {}, eng_mock)
+    assert m_res["ok"] is True
+    assert m_res["engines"][0]["alias"] == "qwen4"
+    assert m_res["engines"][0]["metrics"]["gen_throughput_tok_s"] == 240.0
+
+
+def test_local_subagent_ctl_setup_cli_dry_run():
+    ctl = REPO_ROOT / "mcp-server" / "bin" / "local-subagent-ctl"
+    proc = subprocess.run([sys.executable, str(ctl), "--json", "setup-cli", "all"], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    doc = json.loads(proc.stdout)
+    assert doc["ok"] is True
+    assert doc["dry_run"] is True
+    targets = {c["target"]: c for c in doc["configs"]}
+    assert set(targets.keys()) == {"claude", "codex", "gemini", "agy", "cursor", "opencode", "pi"}
+    assert all(not c["applied"] for c in doc["configs"])
+    assert "local-llm-swarm" in json.dumps(targets["claude"]["json_patch"])
+    assert "[mcp_servers.local-llm-swarm]" in targets["codex"]["toml_block"]

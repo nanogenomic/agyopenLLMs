@@ -4325,9 +4325,9 @@ def _fetch_outputs_sync(lane: str, limit: int) -> Dict[str, Any]:
 
 @mcp.tool(
     name="local_swarm_threads",
-    title="List Local Swarm & AGY Threads (App)",
-    description="App-only tool returning unified local agent threads (AGY, MCP, omp, pi, tmux) plus nested child counts and AGY lanes.",
-    meta=APP_ONLY_META,
+    title="List Local Swarm & Multi-CLI Threads",
+    description="Returns unified agent threads (AGY, Claude Code, Codex CLI, Gemini CLI, MCP, omp, pi, tmux) plus nested child counts and lanes.",
+    meta=APP_CALLABLE_META,
 )
 async def local_swarm_threads(
     source: str = "all",
@@ -4344,9 +4344,9 @@ async def local_swarm_threads(
 
 @mcp.tool(
     name="local_swarm_thread_detail",
-    title="Read Local Swarm Thread Detail (App)",
-    description="App-only tool returning full parsed conversation turns, raw log tail, metadata, and nested child_jobs for a thread.",
-    meta=APP_ONLY_META,
+    title="Read Local Swarm Thread Detail & Unified Lane Stream",
+    description="Returns parsed conversation turns, unified lane_rollup across subagents/workers, raw log tail, and nested child_jobs for any CLI thread.",
+    meta=APP_CALLABLE_META,
 )
 async def local_swarm_thread_detail(
     source: str,
@@ -4361,14 +4361,18 @@ async def local_swarm_thread_detail(
     )
 
 
-def _fetch_lanes_rollup_sync(limit: int = 20) -> Dict[str, Any]:
-    lim = max(1, min(int(limit or 20), 40))
-    qs = urllib.parse.urlencode({"limit": lim})
+def _fetch_lanes_rollup_sync(limit: int = 20, source: str = "all") -> Dict[str, Any]:
+    lim = max(1, min(int(limit or 20), 60))
+    src = (source or "all").strip().lower()
+    qs = urllib.parse.urlencode({"limit": lim, "source": src})
     code, payload, err = _http_get_json_local(f"{LOCAL_SWARM_UI_BASE}/api/lanes-rollup?{qs}", timeout=18.0)
     if code != 200 or not isinstance(payload, dict) or not isinstance(payload.get("lanes"), list):
         mod = _load_local_swarm_ui_mod()
         if mod is not None and hasattr(mod, "collect_all_lanes_rollup"):
-            payload = mod.collect_all_lanes_rollup(limit=lim)
+            try:
+                payload = mod.collect_all_lanes_rollup(limit=lim, source=src)
+            except TypeError:
+                payload = mod.collect_all_lanes_rollup(limit=lim)
         else:
             return {"ok": False, "lanes": [], "lane_count": 0, "error": err or "lanes rollup unavailable"}
     return {
@@ -4377,6 +4381,7 @@ def _fetch_lanes_rollup_sync(limit: int = 20) -> Dict[str, Any]:
         "total_agents": int(payload.get("total_agents") or 0),
         "total_active": int(payload.get("total_active") or 0),
         "total_local_tok_s": float(payload.get("total_local_tok_s") or 0.0),
+        "source_counts": dict(payload.get("source_counts") or {}),
         "lanes": list(payload.get("lanes") or []),
         "updated_utc": str(payload.get("updated_utc") or _utc_now()),
     }
@@ -4384,16 +4389,28 @@ def _fetch_lanes_rollup_sync(limit: int = 20) -> Dict[str, Any]:
 
 @mcp.tool(
     name="local_swarm_lanes_rollup",
-    title="All Lanes Executive Swarm Roll-Up (App)",
-    description="App-only tool returning a unified executive summary across all top-level AGY lanes and their active/recent subagents and local workers.",
-    meta=APP_ONLY_META,
+    title="All Lanes Executive Swarm Roll-Up (Any CLI + App)",
+    description="Returns a unified executive summary across all lanes (AGY App, Claude Code, Codex CLI, Gemini CLI, MCP Swarm, Pi) and their active/recent subagents and workers.",
+    meta=APP_CALLABLE_META,
 )
 async def local_swarm_lanes_rollup(
     limit: int = 20,
+    source: str = "all",
 ) -> types.CallToolResult:
-    res = await asyncio.to_thread(_fetch_lanes_rollup_sync, int(limit))
+    res = await asyncio.to_thread(_fetch_lanes_rollup_sync, int(limit), str(source or "all"))
+    lanes = res.get("lanes") or []
+    lines = [
+        f"{res.get('lane_count', 0)} lanes · {res.get('total_agents', 0)} agents ({res.get('total_active', 0)} active)"
+    ]
+    for ln in lanes[:12]:
+        c = ln.get("counts") or {}
+        lines.append(
+            f"- [{ln.get('cli_badge') or ln.get('source')}] {ln.get('title')} ({ln.get('model') or '?'}) "
+            f"| agents={c.get('total_agents', 1)} active={c.get('active', 0)} err={c.get('error', 0)} "
+            f"| {str(ln.get('coord_headline') or '')[:100]}"
+        )
     return types.CallToolResult(
-        content=[types.TextContent(type="text", text=f"{res.get('lane_count', 0)} lanes, {res.get('total_agents', 0)} agents ({res.get('total_active', 0)} active)")],
+        content=[types.TextContent(type="text", text="\n".join(lines))],
         structured_content=res,
         is_error=not bool(res.get("ok")),
     )
