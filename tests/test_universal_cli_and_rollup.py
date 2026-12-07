@@ -417,3 +417,110 @@ def test_orchestrator_subagent_defaults_inheritance_and_cli_flags(tmp_path: Path
         job_id="sub-123", parent_lane="lane-1", depth=0, max_depth=2, max_children=8, max_waves=4, topology="multi_card_spread"
     )
     assert "Configured child subagent defaults" not in blk
+
+
+def test_live_stream_large_tail_message_end_and_terminal_status_fallback(tmp_path: Path, monkeypatch):
+    v = _load_viewer_module()
+
+    # 1. Log with a 350 KB trailing agent_end line after message_end -> must still recover text/thinking (>256KB window)
+    log_p = tmp_path / "large.log"
+    msg_end_ev = {
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "stopReason": "stop",
+            "content": [
+                {"type": "thinking", "thinking": "Checked shard 5 invariants carefully."},
+                {"type": "text", "text": "Shard 5 completed with zero errors."},
+            ],
+            "usage": {"output": 120, "reasoning": 80},
+        },
+    }
+    huge_agent_end = {"type": "agent_end", "messages": [{"role": "user", "content": "X" * 350000}]}
+    log_p.write_text(json.dumps(msg_end_ev) + "\n" + json.dumps(huge_agent_end) + "\n", encoding="utf-8")
+
+    ls_done = v._parse_live_stream_log(log_p, is_running=False)
+    assert "Shard 5 completed" in ls_done["text"]
+    assert "Checked shard 5" in ls_done["thinking"]
+    assert ls_done["is_streaming"] is False
+
+    ls_run = v._parse_live_stream_log(log_p, is_running=True)
+    assert ls_run["is_streaming"] is True
+
+    # 2. collect_thread_detail("mcp", ...) injects visible answer & terminal TIMEOUT/CANCELLED status even when session.jsonl has tool/thinking msgs
+    state_dir = tmp_path / "mcp_state"
+    logs_dir = state_dir / "logs"
+    specs_dir = state_dir / "specs"
+    sess_dir = state_dir / "sessions"
+    for d in (logs_dir, specs_dir, sess_dir):
+        d.mkdir(parents=True)
+
+    sp_t = sess_dir / "sub-timeout1.jsonl"
+    sp_t.write_text(
+        json.dumps({"type": "session", "id": "s1", "cwd": str(tmp_path), "timestamp": "2026-12-07T08:00:00Z"}) + "\n"
+        + json.dumps({"type": "message", "timestamp": "2026-12-07T08:00:01Z", "message": {"role": "user", "content": "Run deep audit."}}) + "\n"
+        + json.dumps({"type": "message", "timestamp": "2026-12-07T08:00:02Z", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "bash", "arguments": {"command": "ls"}}]}}) + "\n",
+        encoding="utf-8",
+    )
+    lp_t = logs_dir / "sub-timeout1.log"
+    lp_t.write_text(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "Still scanning 983k clips..."}}) + "\n", encoding="utf-8")
+
+    sp_ans = sess_dir / "sub-ansback.jsonl"
+    sp_ans.write_text(sp_t.read_text(encoding="utf-8"), encoding="utf-8")
+
+    jobs_doc = {
+        "jobs": {
+            "sub-timeout1": {
+                "job_id": "sub-timeout1",
+                "status": "timeout",
+                "role": "implementer",
+                "backend": "pi",
+                "model": "qwen4",
+                "cwd": str(tmp_path),
+                "session_path": str(sp_t),
+                "log_path": str(lp_t),
+                "started_at": "2026-12-07T08:00:00Z",
+                "finished_at": "2026-12-07T08:05:00Z",
+                "elapsed_s": 300.0,
+                "turns": 4,
+                "error": "in_flight_generation: exceeded timeout_s=300",
+                "answer": "",
+            },
+            "sub-ansback": {
+                "job_id": "sub-ansback",
+                "status": "done",
+                "role": "implementer",
+                "backend": "pi",
+                "model": "qwen4",
+                "cwd": str(tmp_path),
+                "session_path": str(sp_ans),
+                "log_path": str(lp_t),
+                "started_at": "2026-12-07T08:00:00Z",
+                "finished_at": "2026-12-07T08:01:00Z",
+                "elapsed_s": 60.0,
+                "turns": 2,
+                "answer": "Recovered answer from job record.",
+            },
+        }
+    }
+    monkeypatch.setattr(v, "MCP_STATE_DIR", state_dir)
+    monkeypatch.setattr(v, "MCP_SPECS_DIR", specs_dir)
+    monkeypatch.setattr(v, "_load_mcp_jobs_merged", lambda: list(jobs_doc["jobs"].values()))
+    monkeypatch.setattr(v, "_load_agy_summaries", lambda: ({}, {}))
+    monkeypatch.setattr(v, "_read_handoffs", lambda: [])
+    monkeypatch.setattr(v, "_read_local_tmux_sessions", lambda capture_lines=0: [])
+
+    code1, det1 = v.collect_thread_detail("mcp", "sub-timeout1", max_messages=80)
+    assert code1 == 200 and det1["ok"] is True
+    err_msgs = [m for m in det1["messages"] if m.get("role") == "system" and m.get("is_error")]
+    assert len(err_msgs) == 1
+    assert "Worker TIMEOUT" in err_msgs[0]["title"]
+    assert "Still scanning 983k clips" in err_msgs[0]["text"]
+
+    code2, det2 = v.collect_thread_detail("mcp", "sub-ansback", max_messages=80)
+    assert code2 == 200 and det2["ok"] is True
+    vis_asst = [m for m in det2["messages"] if m.get("role") == "assistant" and not m.get("tool_calls")]
+    assert len(vis_asst) == 1 and "Recovered answer from job record." in vis_asst[0]["text"]
+
+    dash = (REPO_ROOT / "mcp-app-ui" / "dist" / "dashboard.html").read_text(encoding="utf-8")
+    assert "Gestalt Context" in dash and "steps-preview" in dash

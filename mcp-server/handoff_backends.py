@@ -60,7 +60,7 @@ _LOCAL_LAN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "127.0.0.1", "127
 _THINK_TAG_RE = re.compile(r"^\s*(?:<think>.*?</think>\s*|</think>\s*)+", re.S)
 
 _LOG_PARSE_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
-_LOG_TAIL_BYTES = 524288  # 512 KiB tail window -> <5ms parse even on multi-MB logs
+_LOG_TAIL_BYTES = 1048576  # 1 MiB tail window -> covers large trailing agent_end lines while keeping <10ms parse
 
 
 class SecretPolicyError(ValueError):

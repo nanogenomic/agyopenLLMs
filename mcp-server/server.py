@@ -4198,7 +4198,13 @@ def _fetch_thread_detail_sync(source: str, thread_id: str, limit: int) -> Dict[s
         th["agy_lane_id"] = th.get("agy_lane_id") or live_job.get("agy_lane") or live_job.get("parent_conv_id")
         th["output_sha16"] = live_job.get("output_sha16") or th.get("output_sha16")
         th["agent_label"] = th.get("agent_label") or f"{live_job.get('role') or 'worker'} · {live_job.get('backend') or 'pi'}"
-        if live_job.get("answer") and not any(m.get("role") == "assistant" for m in (payload.get("messages") or [])):
+        has_final_asst = any(
+            m.get("role") == "assistant"
+            and not (isinstance(m.get("tool_calls"), list) and len(m["tool_calls"]) > 0)
+            and str(m.get("text") or "").strip()
+            for m in (payload.get("messages") or [])
+        )
+        if live_job.get("answer") and not has_final_asst:
             msgs = list(payload.get("messages") or [])
             msgs.append({
                 "index": len(msgs) + 1,
@@ -4208,6 +4214,7 @@ def _fetch_thread_detail_sync(source: str, thread_id: str, limit: int) -> Dict[s
                 "agent_label": th["agent_label"],
                 "model": str(th.get("model") or ""),
                 "text": redact_secrets(str(live_job["answer"])),
+                "tool_calls": [],
             })
             payload["messages"] = msgs
 

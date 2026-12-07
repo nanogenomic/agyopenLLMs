@@ -2683,8 +2683,8 @@ def _parse_live_stream_log(
 
     try:
         with log_path.open("rb") as f:
-            if fsize > 256 * 1024:
-                f.seek(fsize - 256 * 1024)
+            if fsize > 1024 * 1024:
+                f.seek(fsize - 1024 * 1024)
                 raw_lines = f.read().decode("utf-8", "replace").splitlines()[1:]
             else:
                 raw_lines = f.read().decode("utf-8", "replace").splitlines()
@@ -2761,6 +2761,25 @@ def _parse_live_stream_log(
                     last_dur_ms = float(msg["durationMs"])
                 elif isinstance(msg.get("duration"), (int, float)):
                     last_dur_ms = float(msg["duration"])
+                if not text_parts or not think_parts:
+                    m_content = msg.get("content")
+                    if isinstance(m_content, list):
+                        fallback_t: list[str] = []
+                        fallback_k: list[str] = []
+                        for part in m_content:
+                            if not isinstance(part, dict):
+                                continue
+                            pt = part.get("type")
+                            if pt == "text" and isinstance(part.get("text"), str) and part["text"]:
+                                fallback_t.append(part["text"])
+                            elif pt == "thinking" and isinstance(part.get("thinking"), str) and part["thinking"]:
+                                fallback_k.append(part["thinking"])
+                        if not text_parts and fallback_t:
+                            text_parts = fallback_t
+                        if not think_parts and fallback_k:
+                            think_parts = fallback_k
+                    elif isinstance(m_content, str) and m_content.strip() and not text_parts:
+                        text_parts = [m_content]
                 if msg.get("stopReason") != "toolUse":
                     active_tool = ""
 
@@ -2780,7 +2799,7 @@ def _parse_live_stream_log(
         fallback_chars=len(think_raw) + len(text_raw),
     )
     res = {
-        "is_streaming": bool(is_running and (bool(think_raw) or bool(text_raw) or bool(active_tool))),
+        "is_streaming": bool(is_running),
         "thinking": redact_secrets(think_raw)[-4000:],
         "text": redact_secrets(text_raw)[-8000:],
         "active_tool": redact_secrets(active_tool)[:200],
@@ -6638,6 +6657,62 @@ def collect_thread_detail(source: str, thread_id: str, max_messages: int = 200) 
         mcp_backend = str(job.get("backend") or "pi")
         mcp_model = str(job.get("model_id") or job.get("model") or meta.get("model") or "")
         mcp_agent_label = f"{mcp_role} · {mcp_backend}"
+
+        has_final_asst = any(
+            m.get("role") == "assistant"
+            and not (isinstance(m.get("tool_calls"), list) and len(m["tool_calls"]) > 0)
+            and str(m.get("text") or "").strip()
+            for m in messages
+        )
+        ans_fallback = redact_secrets(str(job.get("answer") or "").strip())
+        if not has_final_asst and ans_fallback:
+            messages.append({
+                "index": len(messages) + 1,
+                "role": "assistant",
+                "ts": str(job.get("finished_at") or job.get("started_at") or ""),
+                "title": "Assistant Output",
+                "agent_label": mcp_agent_label,
+                "model": mcp_model,
+                "text": ans_fallback[:16000],
+                "tool_calls": [],
+            })
+            has_final_asst = True
+
+        err_raw = redact_secrets(str(job.get("error") or "").strip())
+        if status in ("error", "timeout", "cancelled", "turn_cap", "done_empty") or err_raw:
+            stop_r = str(job.get("stop_reason") or "").strip()
+            el_s = job.get("elapsed_s")
+            turns_n = int(job.get("turns") or meta.get("turn_count") or 0)
+            parts_st = [f"status={status}"]
+            if el_s is not None:
+                parts_st.append(f"elapsed={el_s}s")
+            if turns_n:
+                parts_st.append(f"turns={turns_n}")
+            if stop_r and stop_r != status:
+                parts_st.append(f"stop_reason={stop_r}")
+            hdr_line = " | ".join(parts_st)
+            st_lines = [hdr_line]
+            if err_raw:
+                st_lines.append(f"Reason: {err_raw[:800]}")
+            if not has_final_asst:
+                ls_txt = str(live_stream.get("text") or "").strip()
+                ls_thk = str(live_stream.get("thinking") or "").strip()
+                if ls_txt:
+                    st_lines.append(f"Partial output before {status}:\n{ls_txt[-1200:]}")
+                elif ls_thk:
+                    st_lines.append(f"Last in-flight reasoning before {status}:\n{ls_thk[-1000:]}")
+            st_body = "\n".join(st_lines)
+            if not any(m.get("role") == "system" and m.get("is_error") and m.get("text") == st_body for m in messages):
+                messages.append({
+                    "index": len(messages) + 1,
+                    "role": "system",
+                    "system_kind": "job_status",
+                    "is_error": True,
+                    "ts": str(job.get("finished_at") or job.get("started_at") or ""),
+                    "title": f"Worker {status.upper()}",
+                    "text": st_body,
+                })
+
         for m in messages:
             if m.get("role") == "assistant":
                 m.setdefault("agent_label", mcp_agent_label)

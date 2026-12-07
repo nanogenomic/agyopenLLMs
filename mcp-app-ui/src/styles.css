@@ -874,6 +874,23 @@ html, body, #root {
   overflow-y: auto;
 }
 
+.steps-preview {
+  padding: 5px 11px 6px;
+  font-size: 11px;
+  color: var(--fg-secondary);
+  border-top: 1px dashed rgba(148, 163, 184, 0.16);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.user-meta-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
 .step-row {
   border-left: 2px solid rgba(56, 189, 248, 0.32);
   padding: 4px 8px;

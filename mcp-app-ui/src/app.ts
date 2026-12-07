@@ -2568,15 +2568,41 @@ function renderCollapsibleChip(
     </div>`;
 }
 
-function extractCleanUserTask(rawText: string): { roleTag: string; body: string } {
-  const src = String(rawText || "");
+function extractCleanUserTask(rawText: string): {
+  roleTag: string;
+  body: string;
+  gestaltBlock: string;
+  orchBlock: string;
+} {
+  let src = String(rawText || "");
+  let gestaltBlock = "";
+  let orchBlock = "";
+
+  const closedGestalt = /<GESTALT_CONTEXT>([\s\S]*?)<\/GESTALT_CONTEXT>/i.exec(src);
+  if (closedGestalt) {
+    gestaltBlock = closedGestalt[1].trim();
+    src = (src.slice(0, closedGestalt.index) + src.slice(closedGestalt.index + closedGestalt[0].length)).trim();
+  } else {
+    const openGestalt = /<GESTALT_CONTEXT>([\s\S]*?)(?=\n(?:=== RECURSIVE MULTI-CARD ORCHESTRATION MODE ===|Role:\s*|Task:\s*\n))/i.exec(src);
+    if (openGestalt) {
+      gestaltBlock = openGestalt[1].trim();
+      src = (src.slice(0, openGestalt.index) + src.slice(openGestalt.index + openGestalt[0].length)).trim();
+    }
+  }
+
+  const orchRe = /===\s*RECURSIVE MULTI-CARD ORCHESTRATION MODE\s*===([\s\S]*?)===\s*END ORCHESTRATION MODE\s*===/i.exec(src);
+  if (orchRe) {
+    orchBlock = orchRe[1].trim();
+    src = (src.slice(0, orchRe.index) + src.slice(orchRe.index + orchRe[0].length)).trim();
+  }
+
   const m = /^Role:\s*([^\n(]+)(?:[^\n]*)\n+(?:Scoped files:[\s\S]*?\n+)?(?:Prior conversation context:[\s\S]*?\n+)?Autonomous execution contract:[\s\S]*?\n+Task:\s*\n([\s\S]*)$/i.exec(
     src.trim()
   );
   if (m) {
-    return { roleTag: m[1].trim(), body: m[2].trim() };
+    return { roleTag: m[1].trim(), body: m[2].trim(), gestaltBlock, orchBlock };
   }
-  return { roleTag: "", body: src };
+  return { roleTag: "", body: src.trim(), gestaltBlock, orchBlock };
 }
 
 function classifySystemMessageClient(m: ThreadMessage): {
@@ -2655,7 +2681,7 @@ function renderMessageItem(
       return `
         <div class="turn-card role-error">
           <div class="turn-head">
-            <span class="turn-role-label">✖ ERROR</span>
+            <span class="turn-role-label">✖ ${esc(m.title && m.title !== "System Prompt / Runtime" ? m.title : "ERROR")}</span>
             <span class="turn-ts">${esc((m.ts || "").replace("T", " ").slice(0, 19))}</span>
           </div>
           ${renderMarkdownSafe(m.text)}
@@ -2714,6 +2740,36 @@ function renderMessageItem(
 
   if (m.role === "user") {
     const cleanedUser = extractCleanUserTask(m.text);
+    const metaChips: string[] = [];
+    if (cleanedUser.gestaltBlock && mode !== "consolidated") {
+      metaChips.push(
+        renderCollapsibleChip(
+          `${msgKey}:gestalt`,
+          "system",
+          `▸ Gestalt Context (${fmtChars(cleanedUser.gestaltBlock.length)}) — click to inspect`,
+          cleanedUser.gestaltBlock
+        )
+      );
+    }
+    if (cleanedUser.orchBlock && mode !== "consolidated") {
+      metaChips.push(
+        renderCollapsibleChip(
+          `${msgKey}:orch-proto`,
+          "system",
+          `▸ Orchestration Protocol (${fmtChars(cleanedUser.orchBlock.length)}) — click to inspect`,
+          cleanedUser.orchBlock
+        )
+      );
+    }
+    const uFullKey = `${msgKey}:user-full`;
+    const isLongUser = cleanedUser.body.length > 1800 && mode !== "trace";
+    const uOpen = expandedCollapseIds.has(uFullKey);
+    const shownBody = isLongUser && !uOpen ? cleanedUser.body.slice(0, 1100).trimEnd() + "\n\n…" : cleanedUser.body;
+    const expandBtn = isLongUser
+      ? `<div style="margin-top:6px"><button type="button" class="btn-mini" data-collapse-key="${esc(uFullKey)}">${
+          uOpen ? "Collapse prompt ▴" : `Show full prompt (${fmtChars(cleanedUser.body.length)}) ▾`
+        }</button></div>`
+      : "";
     return `
       <div class="turn-card role-user">
         <div class="turn-head">
@@ -2723,7 +2779,9 @@ function renderMessageItem(
           </div>
           <span class="turn-ts">${esc((m.ts || "").replace("T", " ").slice(0, 19))}</span>
         </div>
-        ${renderMarkdownSafe(cleanedUser.body)}
+        ${metaChips.length > 0 ? `<div class="user-meta-chips">${metaChips.join("")}</div>` : ""}
+        ${renderMarkdownSafe(shownBody)}
+        ${expandBtn}
       </div>`;
   }
 
@@ -2841,14 +2899,17 @@ function isWorkingStepMessage(m: ThreadMessage, nextMsg?: ThreadMessage): boolea
 function renderWorkingStepsAccordion(
   group: ThreadMessage[],
   keyPrefix: string,
-  groupIdx: number
+  groupIdx: number,
+  autoExpand = false
 ): string {
   const stepKey = `steps:${keyPrefix}:${groupIdx}`;
-  const open = expandedCollapseIds.has(stepKey);
+  const isToggled = expandedCollapseIds.has(stepKey);
+  const open = autoExpand ? !isToggled : isToggled;
   const toolCounts = new Map<string, number>();
   let stepCount = 0;
   let totalDurMs = 0;
   const errorAlerts: string[] = [];
+  let latestPreview = "";
 
   for (const m of group) {
     if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
@@ -2856,17 +2917,29 @@ function renderWorkingStepsAccordion(
       if (typeof m.duration_ms === "number" && m.duration_ms > 0) {
         totalDurMs += m.duration_ms;
       }
+      if ((m.text || "").trim()) {
+        latestPreview = m.text.trim().replace(/\s+/g, " ").slice(0, 140);
+      }
       for (const tc of m.tool_calls) {
         const nm = tc.name || "tool";
         toolCounts.set(nm, (toolCounts.get(nm) || 0) + 1);
+        if (!(m.text || "").trim()) {
+          latestPreview = `⚙ ${nm}${tc.args ? `(${String(tc.args).slice(0, 90)})` : ""}`;
+        }
       }
     } else if ((m.role === "tool" || m.is_tool_batch) && m.tool_summary) {
+      if (!latestPreview) {
+        latestPreview = String(m.tool_summary).slice(0, 140);
+      }
       if (m.is_tool_batch && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
         for (const tc of m.tool_calls) {
           const nm = tc.name || "tool";
           toolCounts.set(nm, (toolCounts.get(nm) || 0) + 1);
+          latestPreview = `⚙ ${nm}${tc.args ? `(${String(tc.args).slice(0, 90)})` : ""}`;
         }
       }
+    } else if (m.role === "thinking" && (m.text || "").trim()) {
+      latestPreview = `◌ ${m.text.trim().replace(/\s+/g, " ").slice(-140)}`;
     }
     if (m.is_error) {
       errorAlerts.push(
@@ -2904,6 +2977,8 @@ function renderWorkingStepsAccordion(
       })
       .join("");
     bodyHtml = `<div class="steps-body">${stepRows}</div>`;
+  } else if (latestPreview) {
+    bodyHtml = `<div class="steps-preview">Latest: ${esc(latestPreview)}</div>`;
   }
 
   return (
@@ -3658,13 +3733,20 @@ function renderRightStream(forceScrollBottom = false): void {
         | { kind: "worker"; mtime: number; order: number; worker: LocalWorkerSummary };
 
       const timeline: TimelineItem[] = [];
+      const hasVisibleFinalAsst = msgs.some(
+        (m) =>
+          m.role === "assistant" &&
+          !(Array.isArray(m.tool_calls) && m.tool_calls.length > 0) &&
+          (m.text || "").trim().length > 0
+      );
       let prevMt = 0;
       msgs.forEach((m, i) => {
         const mt = m.mtime || parseIsoSec(m.ts) || prevMt + 0.001;
         prevMt = mt;
         if (detailViewMode === "consolidated") {
           const isToolOnlyAsst = m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
-          if ((m.role !== "user" && m.role !== "assistant" && !(m.role === "system" && m.is_error)) || isToolOnlyAsst) return;
+          const allowWorkWhenEmpty = !hasVisibleFinalAsst && (m.role === "tool" || m.is_tool_batch || isToolOnlyAsst || m.role === "thinking");
+          if ((m.role !== "user" && m.role !== "assistant" && !(m.role === "system" && m.is_error) && !allowWorkWhenEmpty) || (isToolOnlyAsst && hasVisibleFinalAsst)) return;
         }
         timeline.push({ kind: "msg", mtime: mt, order: i, msg: m, idx: i });
       });
@@ -3706,7 +3788,7 @@ function renderRightStream(forceScrollBottom = false): void {
       let ti = 0;
       while (ti < timeline.length) {
         const item = timeline[ti];
-        if (item.kind === "msg" && detailViewMode === "unified") {
+        if (item.kind === "msg" && (detailViewMode === "unified" || (detailViewMode === "consolidated" && !hasVisibleFinalAsst))) {
           const nextItem = timeline[ti + 1];
           const nextMsg = nextItem && nextItem.kind === "msg" ? nextItem.msg : undefined;
           if (isWorkingStepMessage(item.msg, nextMsg)) {
@@ -3720,7 +3802,17 @@ function renderRightStream(forceScrollBottom = false): void {
               group.push(curM);
               tj += 1;
             }
-            renderedChunks.push(renderWorkingStepsAccordion(group, selectedThreadId, ti));
+            const hasLaterWorking = timeline
+              .slice(tj)
+              .some(
+                (it) =>
+                  it.kind === "msg" &&
+                  (it.msg.role === "tool" ||
+                    it.msg.is_tool_batch ||
+                    (it.msg.role === "assistant" && Array.isArray(it.msg.tool_calls) && it.msg.tool_calls.length > 0))
+              );
+            const autoExp = (!hasVisibleFinalAsst || isRunningStatus(th?.status)) && !hasLaterWorking;
+            renderedChunks.push(renderWorkingStepsAccordion(group, selectedThreadId, ti, autoExp));
             ti = tj;
             continue;
           }
