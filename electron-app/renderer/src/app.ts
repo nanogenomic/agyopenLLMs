@@ -175,6 +175,9 @@ interface ThreadMessage {
   model?: string;
   system_kind?: string;
   sender_label?: string;
+  sender_id?: string;
+  sender_model?: string;
+  sender_kind?: string;
   text: string;
   chars?: number;
   is_tool_batch?: boolean;
@@ -353,10 +356,18 @@ function threadStatusPill(st?: string): string {
 function shortModelName(m?: string): string {
   if (!m) return "auto";
   const low = m.toLowerCase();
-  if (low.includes("qwen4")) return "qwen4";
-  if (low.includes("flash-next") || low.includes("qwen38")) return "flash-next";
-  if (low.includes("lfm3-vl")) return "lfm3-vl";
-  if (low.includes("lfm3")) return "lfm3";
+  if (low.includes("qwen4")) return "Qwen4-35B";
+  if (low.includes("flash-next") || low.includes("qwen38")) return "Flash-Next";
+  if (low.includes("lfm3-vl")) return "LFM3-VL";
+  if (low.includes("lfm3")) return "LFM3";
+  if (low.includes("gemini-4-neon")) {
+    const eff = low.includes("xhigh") ? " (XHigh)" : low.includes("high") ? " (High)" : low.includes("medium") ? " (Med)" : low.includes("low") ? " (Low)" : "";
+    return `Neon${eff}`;
+  }
+  if (low.includes("gemini-4-hydrogen")) {
+    const eff = low.includes("xhigh") ? " (XHigh)" : low.includes("high") ? " (High)" : low.includes("medium") ? " (Med)" : low.includes("low") ? " (Low)" : "";
+    return `Hydrogen${eff}`;
+  }
   if (low === "agy-app") return "agy-app";
   return m.length > 24 ? m.slice(0, 23) + "…" : m;
 }
@@ -1395,7 +1406,33 @@ function renderMessageItem(m: ThreadMessage, keyPrefix: string, idx: number, mod
     const low = (m.text || "").toLowerCase();
     if (m.system_kind === "peer_message") {
       if (mode === "consolidated") return "";
-      return `<div class="turn-card role-peer"><div class="turn-head"><span class="turn-role-label">📨 PEER · ${esc(m.sender_label || "Peer")}</span><span class="turn-ts">${esc((m.ts || "").replace("T", " ").slice(0, 19))}</span></div>${renderMarkdownSafe(m.text)}</div>`;
+      const kindBadge =
+        m.sender_kind === "subagent"
+          ? "SUBAGENT"
+          : m.sender_kind === "swarm_worker"
+          ? "SWARM WORKER"
+          : "PEER LANE";
+      const sLabel = m.sender_label || "Peer";
+      const sModel = m.sender_model || m.model || "";
+      const sidChip =
+        m.sender_id && sLabel.toLowerCase() !== m.sender_id.toLowerCase()
+          ? `<span class="chip mono">${esc(m.sender_id)}</span>`
+          : "";
+      const modelChip = sModel
+        ? `<span class="chip chip-model" title="${esc(sModel)}">${esc(shortModelName(sModel))}</span>`
+        : "";
+      return `
+        <div class="turn-card role-peer">
+          <div class="turn-head">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="turn-role-label">📨 ${kindBadge} · ${esc(sLabel)}</span>
+              ${sidChip}
+              ${modelChip}
+            </div>
+            <span class="turn-ts">${esc((m.ts || "").replace("T", " ").slice(0, 19))}</span>
+          </div>
+          ${renderMarkdownSafe(m.text)}
+        </div>`;
     }
     if (mode === "consolidated") return "";
     const sysTitle = low.includes("plan mode") || low.includes("<plan>") ? "AGY Harness · Plan / Directive" : m.title || "System / Runtime";
