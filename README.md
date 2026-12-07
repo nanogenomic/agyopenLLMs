@@ -2,24 +2,93 @@
 
 A self-contained, zero-cloud-quota orchestration suite for running **recursive multi-turn, multi-GPU local LLM subagent swarms** (`mode="single"` leaf execution vs. `mode="orchestrate"` multi-wave autonomous orchestration), interactive MCP/Electron/SSH command decks, and on-demand external handoffs (`codex`, `grok`, `claude`, and OpenAI/Anthropic SSE endpoints).
 
-## What's New in v2 (Multi-Card Scaling & Recursive Orchestration)
+![Hybrid Cloud + Local LLM Swarm Hero](assets/hybrid_llm_swarm_hero.png)
+
+---
+
+## Benchmarks & Actual Multi-GPU Swarm Behavior
+
+Evaluated on a dual RTX PRO 6000 Blackwell setup (**GPU1 `:8014`** `Qwen4-35B-A3B` SGLang `DFlash2 B=8`, 32 slots, 1M ctx + **GPU2 `:8012`** `Qwen3.8-Flash-Next`, 8 slots, 2M ctx + native vision) across:
+- **`18` matched cloud/hybrid/local swarm arms** (`108` live repo runs across 6 tasks, **`N = 499` blinded 3-judge out-of-family episodes**, `0` blinding leaks, `Q4↔FN r = 0.8752`, strictly out-of-family `GPT-6.2-Astra` anchor),
+- **`14` combinatorial model × effort cells × 20 closed-book hard reasoning problems** (`280` `0-bash` exact-oracle runs measuring accuracy vs. output tokens), and
+- **`996` live multi-GPU swarm jobs (`565` real production runs)** captured in production telemetry.
+
+### 1. Actual Swarm Execution Traces & Live Production Telemetry
+
+Real UTC-timestamped Gantt execution trees on Task T5 (Multi-File Forensic Triage) alongside `565` real production local-swarm delegations:
+
+![Actual Multi-GPU Swarm Execution Traces and Production Telemetry](assets/actual_swarm_behavior.png)
+
+**What the live execution traces prove:**
+- **Static vs. Live-Bash Verifiers (`N4` → `N4v`, commit `f6d5cbe`):** Blocking `bash` on read-only `d=2` verifiers forced them to spin statically for **`133–181s`** each (`2.0–5.0/8` Astra) and spawn duplicate retries (`302s` local span, `86.4k` local tokens). Giving `role="verifier"` non-mutating live `bash` (`pytest --cache-clear`, `python3`, `sha256sum`) + a workspace-mutation guard cut T5 local span **`3.0×` (`302s → 101s`)**, cut local tokens **`3.5×` (`86.4k → 24.8k`)**, and lifted `d=2` verifiers to **`8.0/8` Astra in `13–31s`**.
+- **Production Recapitulation (`n = 565` real jobs):** In live v2 usage (`n = 105`), **`84.8%`** of delegations are flat 2-tier single leaves (`d=0 → d=1`) and **`15.2%`** are recursive 3-tier `orchestrate` trees. Of `Qwen4-35B` production errors, **`71%` (`25/35`)** were `--done-check` deterministically catching failing tests/checks — only **`2.2%`** of runs hit an engine/process crash.
+
+### 2. 18-Arm Cloud-Main, Hybrid & Pure-Local Swarm Matrix (`N = 499` Blinded Episodes)
+
+![18-Arm Flow Quality and Output-Token Benchmark](assets/flow_benchmark_18arm.png)
+
+| Arm / Topology | Tier | OOF-Cal (`0–8`) | Pure OOF Astra (`0–8`) | OOF Pass % | Mean Wall | Mean Out Tok / Task | XML Leaks | Key Takeaway |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`C1: Hydrogen (High) Solo`** | `1` (Cloud) | **6.90** | **8.00** | 100.0% | **34.7s** | **7.9k** | 0 | Fastest single-file baseline |
+| **`C0: Neon (XHigh) Solo`** | `1` (Cloud) | **6.90** | 7.83 | 100.0% | 86.6s | 10.5k | 0 | Top single-agent cloud anchor |
+| **`A1: Qwen4-35B Solo`** | `1` (`$0` Local) | 6.70 | 7.17 | 83.3% | 62.7s | 13.2k | **0** | `2.4×` faster than Flash-Next solo (`5/6` det) |
+| **`A0: Flash-Next Solo`** | `1` (`$0` Local) | 6.66 | 6.83 | 100.0% | 151.6s | 16.4k | 5 | `6/6` det pass solo at `$0` |
+| **`C3h: Neon → Hydrogen (High)`** | `2` (Cloud) | **6.72** | **7.28** | 83.3% | 148.4s | 32.1k | 0 | `#1` multi-tier cloud quality |
+| **`C3m: Neon → Hydrogen (Med)`** | `2` (Cloud) | 6.63 | 7.11 | 83.3% | **112.4s** | 23.2k | 0 | Fastest cloud-on-cloud subagent |
+| **`C3x: Neon → Hydrogen (XHigh)`** | `2` (Cloud) | 6.55 | 6.78 | 72.2% | 230.6s | 66.1k | 0 | Overthinking leaf hurts quality (`2×` tokens) |
+| **`C2: Neon → Neon (XHigh)`** | `2` (Cloud) | 6.44 | 6.78 | 83.3% | 296.6s | 54.3k | 0 | Slowest & most expensive 2-tier cloud arm |
+| **`N2: Neon → Qwen4 (High)`** | `2` (Hybrid) | **6.58** | **7.22** | **94.4%** | **132.9s** | **22.8k** (`7.6k` cloud) | **0** | **#1 Cloud-Quota ROI: beats `C2` at `7.2×` fewer cloud tokens!** |
+| **`N1: Neon → Flash-Next (Med)`** | `2` (Hybrid) | 6.29 | 6.70 | 77.8% | 221.4s | 28.5k | 1 | Use strictly for vision / `>256K` ctx |
+| **`N4v: Neon → Q4 → Q4* (Live Bash Ver)`** | `3` (Hybrid) | **6.20** | **6.36** | 76.2% | **251.8s** | **48.9k** | **0** | **#1 3-tier flow: `+3.24` Astra verifier lift, zero depth decay (`Δ=+0.10`)** |
+| **`N5: Neon → FN → Q4* (Coop+Bash Ver)`** | `3` (Hybrid) | 6.11 | 6.12 | **81.4%** | 410.6s | 60.4k | 31 | Middle FN adds `+159s` & `31` leaks under cloud root |
+| `N4: Neon → Q4 → Q4 (Static Ver)` | `3` (Hybrid) | 5.54 | 5.36 | 68.2% | 313.6s | 70.4k | 0 | Pre-fix baseline (`d=2` ver `2.43/8` Astra) |
+| `N3: Neon → FN → FN (Static Ver)` | `3` (Hybrid) | 5.38 | 5.38 | 56.5% | 321.6s | 61.0k | 27 | Pre-fix Flash-Next 3-tier baseline |
+| **`F3: FN → Q4 → Q4 (Coop Dual)`** | `3` (`$0` Local) | **5.89** | **5.91** | 68.2% | 258.1s | 50.0k (`$0`) | 35 | **#1 Pure `$0` Local 3-tier (`6/6` det, `0/44` timeouts)** |
+| `F2: Q4 → Q4 → Q4` | `3` (`$0` Local) | 5.79 | 5.81 | 72.9% | **210.0s** | 70.1k (`$0`) | **0** | Fastest pure-local (`5/6` det, `0` leaks) |
+| `F1: FN → FN → FN` | `3` (`$0` Local) | 5.29 | 5.34 | 62.7% | 416.9s | 66.6k (`$0`) | 25 | Slow recursive FN tool loops |
+| `F4: Q4 → FN → FN` | `3` (`$0` Local) | 5.06 | 4.93 | 46.9% | 353.9s | 62.7k (`$0`) | 14 | Inverted hierarchy (worst arm) |
+
+### 3. Combinatorial Intelligence × Thinking Effort × Output-Token Scaling (`14` Cells × `20` Problems)
+
+![Combinatorial Intelligence, Effort, and Output-Token Benchmark](assets/intel_effort_benchmark.png)
+
+- **Thinking-Verbosity Tax, Not a Reasoning Cliff:** Across `60` closed-book attempts per local model (`20` problems × `3` efforts: `low` `16k` cap, `medium`/`high` `24k` cap, `xhigh` `32k` cap):
+  - **Flash-Next (`:8012`)** scored **`57/60`** raw (`18/20` low, `19/20` med, **`20/20` xhigh**). All **`3`** misses hit `finish_reason="length"` with empty final content → **`57/57 (100.0%)`** on completed (`finish_reason="stop"`) runs!
+  - **Qwen4-35B (`:8014`)** scored **`49/60`** raw (`16/20` low, `16/20` high, `17/20` xhigh). **`10/11`** misses hit `finish_reason="length"` and `1/11` closed with empty content after `</think>` → **`49/50 (98.0%)`** on completed (`finish_reason="stop"`) runs!
+  - Local models require **`3–5×` more thinking tokens** than cloud frontier models (`5.5k–11.1k` vs. `2.0k–2.4k` tok/problem), so `agyopenLLMs` configures high output caps (`65K–131K` in `pi`, `16K` default in `handoff_backends.py`) while defaulting tool-loop workers to `low`/`high` instead of `xhigh`.
+
+### 4. Empirically Optimal Routing Protocol Matrix
+
+| Use Case | Recommended Stack & Effort | Why |
+|---|---|---|
+| **Cloud Coordinator → Parallel Local Subagents (Default, ~85–90% of work)** | **`Cloud Main → Qwen4-35B (High)` (`N2`)** | `7.22/8` Astra, `94.4%` pass, `133s`, `0` XML leaks — beats `Cloud→Cloud XHigh` at **`7.2×` fewer cloud tokens** |
+| **Cloud Coordinator → 3-Tier Deep Local Tree** | **`Cloud Main → Qwen4 (High) → Qwen4 (High)` w/ Live Bash Verifier (`N4v`)** | `6.36/8` Astra, `252s`, `0` leaks, zero `d=1→d=2` decay (`+3.24` verifier lift). Skip middle Flash-Next under a cloud root. |
+| **Pure `$0` Local 3-Tier Swarm (No Cloud Brain)** | **`cooperative_dual`: `Flash-Next (Med, d=0)` → `Qwen4 (High, d=1/d=2)` (`F3`)** | Flash-Next supplies `20/20` root planning while Qwen4 executes fast with `0` leaks & `0%` timeouts |
+| **Vision, PDFs, or `>256K` Context / Hard Closed-Book Reasoning** | **`Flash-Next (Med/XHigh)`** (`max_tokens >= 24576`) | Native vision + `2M` ctx + `20/20` closed-book reasoning at `xhigh` |
+| **Automated Verification (`d=1`/`d=2`)** | **`role="verifier"` (`allow_verify_bash=True`) + `--done-check`** | Read-only live `bash` + workspace-mutation guard eliminates static verifier theater (`0` workspace mutations) |
+
+Full methodology, per-task deterministic oracle tables, and statistical CIs: **[`BENCHMARKS.md`](BENCHMARKS.md)**.
+
+---
+
+## What's New in v2 (Multi-Card Scaling, Live-Bash Verifiers & Recursive Orchestration)
 
 1. **Dynamic N-Card Fleet Registry & Anti-Stampede Load Balancer (`mcp-server/fleet_scheduler.py`):**
    - Scales cleanly from **1 GPU to 16+ GPU cards** via `SWARM_FLEET_CONFIG` / `~/.config/local-llm-swarm/fleet.json` (see [`fleet.example.json`](fleet.example.json)) or `SWARM_EXTRA_CARDS` JSON env var, on top of configurable env defaults.
    - Merges live Prometheus telemetry (`running_reqs`, `queued_reqs`, `kv_usage_pct`, `gen_throughput_tok_s`) with flock-tracked in-flight reservations (`reserved_by_card`) so parallel fan-outs **never stampede a single GPU card**.
    - Four topologies: `multi_card_spread` (proportional N-card slot & KV spreading), `cooperative_dual` (long-context/vision orchestrator + high-slot execution cards), `qwen4_primary` (high-slot primary + smooth spillover), and `hybrid_external`.
-   - **Automatic Cross-Card Independent Verification:** When `verify=True` or an orchestrator spawns a `verifier`/`auditor`/`reviewer`, the scheduler automatically prefers a **different healthy GPU card/model** than the worker being verified.
-   - **Capability-Accurate Routing:** Vision/long-context routing triggers on actual image/PDF files, explicit visual tasks, or >180K-char prompts — eliminating false positives on prose mentioning `"1m"` / `"2m"`.
+   - **Automatic Cross-Card Independent Verification & Live-Bash Verifier Guard (`f6d5cbe`):** `role="verifier"` and `role="auditor"` run read-only non-mutating `bash` (`pytest --cache-clear`, `python3`, `sha256sum`) with automatic workspace-mutation detection and cross-card GPU placement.
+   - **Engine-Valid Thinking Effort Normalization (`mcp-server/engines.py`):** Enforces per-engine effort contracts (`qwen4`: `off|low|high|xhigh`, never `medium`; `flash-next`: `off|low|medium|xhigh`, never `high`) with role-aware defaults (`explorer`/`researcher` → `low`; `implementer`/`verifier`/`orchestrator` → `high`/`medium`).
 
 2. **First-Class Execution Modes: `mode="single"` vs. `mode="orchestrate"` (`mcp-server/orchestrator_engine.py`):**
    - **`mode="single"` (Leaf Worker):** Lean, focused execution with minimal tool prefix bloat, scoped `--file` ownership, concrete `--done-check` auto-repair, and **raw `<tool_call>` leak detection with automatic cross-card failover**.
    - **`mode="orchestrate"` (Recursive Multi-Wave Agent):** One agent decomposes a complex objective, spawns waves of focused `mode="single"` workers across all healthy GPU cards via native `local_fleet_*` tools or `local-subagent-ctl`, waits and inspects child receipts, sends KV-cached follow-ups (`send`), spawns repair/verification waves, and **keeps going across turns** until every task passes verification.
    - **Hard Safety Guardrails:** `depth <= max_depth` (default `2`, ceiling `3`), `max_children` per orchestrator (default `16`), `max_waves`, and **cascading subtree cancellation** (`local_subagent_cancel(..., cascade=True)`).
 
-3. **Native MCP Tools (`19` total) + Portable CLI (`mcp-server/bin/local-subagent-ctl`) + `pi` Bridge (`pi-extension/local-fleet-bridge.ts`):**
+3. **Native MCP Tools (`19` total) + Portable CLI (`mcp-server/bin/local-subagent-ctl`) + `pi` Bridge (`pi-extension/local-fleet-bridge.ts`) + Live Streaming UI (`viewer-server/`, `mcp-app-ui/`, `electron-app/`):**
    - Core & telemetry: `local_models`, `local_cascade_route`, `local_agent_run`, `local_agent_fanout`
    - Multi-card async orchestration: **`local_swarm_orchestrate`**, **`local_subagent_tree`**, `local_subagent_spawn`, `local_subagent_fanout` (`concurrency=0` auto-scales to total healthy card headroom, up to 64 tasks / 48 concurrent), `local_subagent_status`, `local_subagent_wait`, `local_subagent_result`, `local_subagent_send`, `local_subagent_cancel` (`cascade=True`)
-   - App workspace tools: `local_swarm_threads`, `local_swarm_thread_detail`, `local_swarm_outputs`, `local_swarm_stream_to_agy`, `local_swarm_gestalt`, `local_swarm_gestalt_update`
+   - App workspace & live streaming tools: `local_swarm_threads`, `local_swarm_thread_detail`, `local_swarm_outputs`, `local_swarm_stream_to_agy`, `local_swarm_gestalt`, `local_swarm_gestalt_update`
 
 ## Quick Start
 
@@ -36,7 +105,7 @@ Built-in loopback defaults are also configurable via env vars (`SWARM_PRIMARY_UR
 ### 2. Run MCP Server or CLI
 ```bash
 python3 -m venv mcp-server/.venv
-mcp-server/.venv/bin/pip install -r mcp-server/requirements.txt
+mcp-server/.venv/pip install -r mcp-server/requirements.txt
 ./mcp-server/bin/local-llm-swarm-mcp
 ```
 
