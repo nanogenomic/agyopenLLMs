@@ -1160,6 +1160,7 @@ async function loadThreadDetail(source: string, threadId: string, silent = true)
       limit: 200,
     });
     const sc = res?.structuredContent as ThreadDetail | undefined;
+    if (selectedThreadId !== threadId) return;
     if (sc && sc.ok) {
       const prevLen = selectedDetail?.id === threadId ? (selectedDetail.messages?.length || 0) : 0;
       const nextLen = sc.messages?.length || 0;
@@ -3471,10 +3472,16 @@ function renderRightStream(forceScrollBottom = false): void {
           : swarmPosts.filter(
               (p) => p.agent === swarmRosterFilter || (p.mentions || []).includes(swarmRosterFilter)
             );
-      newKey = `sb:${selectedThreadId}:${swarmPosts.length}:${swarmRosterFilter}:${isLinkedToChat()}`;
+      const expectedSb = selectedDetail?.swarm_board_total || th?.swarm_board_count || 0;
+      newKey = `sb:${selectedThreadId}:${swarmPosts.length}:${expectedSb}:${swarmRosterFilter}:${isLinkedToChat()}`;
       html =
         swarmPosts.length === 0
-          ? `<div class="empty-state">No Swarm Board posts recorded for this conversation.</div>`
+          ? expectedSb > 0
+            ? `<div class="empty-state">
+                <div>Lane reports <strong>${expectedSb}</strong> Swarm Board posts, but the detail payload returned 0 (stale MCP server process or transient timeout). Reload the <code>local-llm-swarm</code> MCP server or click Retry.</div>
+                <div style="margin-top:10px"><button type="button" class="btn btn-sm" id="btn-retry-thread-detail">↻ Retry Swarm Board</button></div>
+              </div>`
+            : `<div class="empty-state">No Swarm Board posts recorded for this conversation.</div>`
           : `<div class="swarm-filter-bar">${rosterPills.join("")}</div>` +
             filteredPosts.map((p) => renderSwarmPostCard(p, laneId, true)).join("");
     } else if (msgs.length === 0 && swarmPosts.length === 0 && localWorkers.length === 0 && !selectedDetail?.live_stream?.is_streaming && !isRunningStatus(th?.status)) {
@@ -4444,6 +4451,12 @@ function bindGlobalEvents(): void {
       const src = jumpBtn.getAttribute("data-jump-src") || "mcp";
       const tid = jumpBtn.getAttribute("data-jump-id") || "";
       selectThread(src, tid, "unified");
+      return;
+    }
+
+    if (target.closest("#btn-retry-thread-detail")) {
+      lastRenderedStreamKey = "";
+      void loadThreadDetail(selectedSource, selectedThreadId, false).then(() => renderWorkspaceParts());
       return;
     }
 

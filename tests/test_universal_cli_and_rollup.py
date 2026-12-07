@@ -203,3 +203,47 @@ def test_local_subagent_ctl_setup_cli_dry_run():
     assert all(not c["applied"] for c in doc["configs"])
     assert "local-llm-swarm" in json.dumps(targets["claude"]["json_patch"])
     assert "[mcp_servers.local-llm-swarm]" in targets["codex"]["toml_block"]
+
+
+def test_mcp_server_valid_sources_timeouts_and_mtime_reload(tmp_path: Path, monkeypatch):
+    import os
+    import inspect
+    import server as srv
+
+    assert {"mcp", "omp", "pi", "tmux", "agy", "claude", "codex", "gemini"}.issubset(
+        srv._VALID_THREAD_SOURCES
+    )
+
+    # Verify HTTP client timeouts are >= 10s so busy collectors don't falsely fall back
+    for fn in (srv._fetch_threads_sync, srv._fetch_thread_detail_sync, srv._fetch_outputs_sync):
+        src_txt = inspect.getsource(fn)
+        assert "timeout=2.5" not in src_txt and "timeout=3.0" not in src_txt
+        assert ("timeout=10.0" in src_txt) or ("timeout=12.0" in src_txt)
+
+    # Verify _load_local_swarm_ui_mod resolves fallback + reloads when file mtime advances
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(srv, "_LOCAL_SWARM_UI_MOD", None)
+    monkeypatch.setattr(srv, "_LOCAL_SWARM_UI_MOD_MTIME", 0.0)
+
+    mod1 = srv._load_local_swarm_ui_mod()
+    assert mod1 is not None
+    assert hasattr(mod1, "collect_thread_detail")
+
+    # Point HOME~/.local/bin/local-swarm-ui to a tiny module and bump mtime
+    bin_dir = tmp_path / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    fake_ui = bin_dir / "local-swarm-ui"
+    fake_ui.write_text("MARKER_VERSION = 1\n", encoding="utf-8")
+    os.utime(fake_ui, (1700000000, 1700000000))
+    mod_a = srv._load_local_swarm_ui_mod()
+    assert mod_a.MARKER_VERSION == 1
+
+    # Same mtime -> cached object
+    assert srv._load_local_swarm_ui_mod() is mod_a
+
+    # Newer mtime -> auto-reloaded object
+    fake_ui.write_text("MARKER_VERSION = 2\n", encoding="utf-8")
+    os.utime(fake_ui, (1700000010, 1700000010))
+    mod_b = srv._load_local_swarm_ui_mod()
+    assert mod_b is not mod_a
+    assert mod_b.MARKER_VERSION == 2

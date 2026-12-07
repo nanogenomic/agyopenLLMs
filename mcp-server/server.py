@@ -3687,8 +3687,9 @@ async def local_subagent_tree(
 # ---------------------------------------------------------------------------
 
 _LOCAL_SWARM_UI_MOD: Any = None
+_LOCAL_SWARM_UI_MOD_MTIME: float = 0.0
 _SAFE_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,180}$")
-_VALID_THREAD_SOURCES = {"mcp", "omp", "pi", "tmux", "agy"}
+_VALID_THREAD_SOURCES = {"mcp", "omp", "pi", "tmux", "agy", "claude", "codex", "gemini"}
 
 
 def _http_get_json_local(url: str, timeout: float = 2.5) -> Tuple[int, Optional[Dict[str, Any]], Optional[str]]:
@@ -3711,12 +3712,20 @@ def _http_get_json_local(url: str, timeout: float = 2.5) -> Tuple[int, Optional[
 
 
 def _load_local_swarm_ui_mod() -> Any:
-    global _LOCAL_SWARM_UI_MOD
-    if _LOCAL_SWARM_UI_MOD is not None:
-        return _LOCAL_SWARM_UI_MOD
-    ui_script = Path("~/.local/bin/local-swarm-ui")
-    if not ui_script.is_file():
+    global _LOCAL_SWARM_UI_MOD, _LOCAL_SWARM_UI_MOD_MTIME
+    candidates = [
+        Path("~/.local/bin/local-swarm-ui").expanduser(),
+        Path(__file__).resolve().parent.parent / "viewer-server" / "local-swarm-ui",
+    ]
+    ui_script = next((p for p in candidates if p.is_file()), None)
+    if ui_script is None:
         return None
+    try:
+        cur_mtime = float(ui_script.stat().st_mtime)
+    except OSError:
+        cur_mtime = 0.0
+    if _LOCAL_SWARM_UI_MOD is not None and _LOCAL_SWARM_UI_MOD_MTIME == cur_mtime:
+        return _LOCAL_SWARM_UI_MOD
     loader = importlib.machinery.SourceFileLoader("local_swarm_ui_fallback", str(ui_script))
     spec = importlib.util.spec_from_loader("local_swarm_ui_fallback", loader)
     if spec is None or spec.loader is None:
@@ -3724,6 +3733,7 @@ def _load_local_swarm_ui_mod() -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     _LOCAL_SWARM_UI_MOD = mod
+    _LOCAL_SWARM_UI_MOD_MTIME = cur_mtime
     return mod
 
 
@@ -3964,7 +3974,7 @@ def _fetch_threads_sync(source: str, limit: int, include_tests: bool) -> Dict[st
     fetch_lim = max(lim, 200)
 
     qs = urllib.parse.urlencode({"source": src, "limit": fetch_lim})
-    code, payload, err = _http_get_json_local(f"{LOCAL_SWARM_UI_BASE}/api/threads?{qs}", timeout=2.5)
+    code, payload, err = _http_get_json_local(f"{LOCAL_SWARM_UI_BASE}/api/threads?{qs}", timeout=10.0)
     if code != 200 or not isinstance(payload, dict) or not isinstance(payload.get("threads"), list):
         mod = _load_local_swarm_ui_mod()
         if mod is not None and hasattr(mod, "collect_threads"):
@@ -4007,7 +4017,7 @@ def _fetch_threads_sync(source: str, limit: int, include_tests: bool) -> Dict[st
     # Fetch AGY lanes cleanly (even when filtered to a non-agy source) so tree sidebar works
     agy_source_threads = [t for t in threads if t.get("source") == "agy"]
     if src != "all" and src != "agy" and not agy_source_threads:
-        agy_code, agy_payload, _ = _http_get_json_local(f"{LOCAL_SWARM_UI_BASE}/api/threads?source=agy&limit=40", timeout=1.5)
+        agy_code, agy_payload, _ = _http_get_json_local(f"{LOCAL_SWARM_UI_BASE}/api/threads?source=agy&limit=40", timeout=6.0)
         if agy_code == 200 and isinstance(agy_payload, dict):
             agy_source_threads = list(agy_payload.get("threads") or [])
 
@@ -4060,7 +4070,7 @@ def _fetch_threads_sync(source: str, limit: int, include_tests: bool) -> Dict[st
             "updated_utc": str(a.get("updated_utc") or ""),
         })
 
-    counts: Dict[str, int] = {"mcp": 0, "omp": 0, "pi": 0, "tmux": 0, "agy": 0}
+    counts: Dict[str, int] = {"mcp": 0, "omp": 0, "pi": 0, "tmux": 0, "agy": 0, "claude": 0, "codex": 0, "gemini": 0}
     for t in filtered:
         s_k = str(t.get("source") or "")
         if s_k in counts:
@@ -4091,7 +4101,7 @@ def _fetch_thread_detail_sync(source: str, thread_id: str, limit: int) -> Dict[s
 
     lim = max(10, min(int(limit or 160), 500))
     url = f"{LOCAL_SWARM_UI_BASE}/api/threads/{urllib.parse.quote(src, safe='')}/{urllib.parse.quote(tid, safe='')}?limit={lim}"
-    code, payload, err = _http_get_json_local(url, timeout=3.0)
+    code, payload, err = _http_get_json_local(url, timeout=12.0)
     if code != 200 or not isinstance(payload, dict) or not payload.get("ok"):
         mod = _load_local_swarm_ui_mod()
         if mod is not None and hasattr(mod, "collect_thread_detail"):
@@ -4306,7 +4316,7 @@ def _fetch_outputs_sync(lane: str, limit: int) -> Dict[str, Any]:
     ln = (lane or "all").strip() or "all"
     lim = max(1, min(int(limit or 100), 300))
     qs = urllib.parse.urlencode({"lane": ln, "limit": lim})
-    code, payload, err = _http_get_json_local(f"{LOCAL_SWARM_UI_BASE}/api/outputs?{qs}", timeout=2.5)
+    code, payload, err = _http_get_json_local(f"{LOCAL_SWARM_UI_BASE}/api/outputs?{qs}", timeout=10.0)
     if code != 200 or not isinstance(payload, dict) or not isinstance(payload.get("outputs"), list):
         mod = _load_local_swarm_ui_mod()
         if mod is not None and hasattr(mod, "collect_consolidated_outputs"):
