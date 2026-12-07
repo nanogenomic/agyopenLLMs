@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Contributors. Licensed under the Apache-2.0 License.
 """Comprehensive tests for N-Card Fleet Scheduling & Recursive Multi-Turn Orchestration."""
 from __future__ import annotations
 
@@ -11,7 +10,7 @@ from typing import Any, Dict, List
 
 import pytest
 
-LIB_DIR = Path(__file__).resolve().parent.parent / "mcp-server"
+LIB_DIR = Path(__file__).resolve().parent.parent
 if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
@@ -27,7 +26,7 @@ def _mock_4card_engines() -> List[Dict[str, Any]]:
             "id": "gpu1-qwen4",
             "card_id": "gpu1-qwen4",
             "alias": "qwen4",
-            "pi_provider": "zeta-gpu1",
+            "pi_provider": "gpu1",
             "tier": "tier2",
             "base_url": "http://127.0.0.1:8014/v1",
             "primary_model": "qwen4-35b-a3b",
@@ -43,7 +42,7 @@ def _mock_4card_engines() -> List[Dict[str, Any]]:
             "id": "gpu2-flash",
             "card_id": "gpu2-flash",
             "alias": "flash-next",
-            "pi_provider": "zeta-gpu2",
+            "pi_provider": "gpu2",
             "tier": "tier3",
             "base_url": "http://127.0.0.1:8012/v1",
             "primary_model": "qwen38-flash-next",
@@ -367,7 +366,7 @@ def test_raw_tool_call_leak_detection_and_cross_card_recovery(tmp_path: Path, mo
         "routing": {
             "card_id": "gpu2-flash",
             "resolved_alias": "flash-next",
-            "pi_provider": "zeta-gpu2",
+            "pi_provider": "gpu2",
             "pi_model_arg": "flash-next",
             "model_id": "qwen38-flash-next",
             "base_url": "http://127.0.0.1:8012/v1",
@@ -483,7 +482,7 @@ def test_orchestrate_mode_auto_continues_after_children_finish(tmp_path: Path, m
         "routing": {
             "card_id": "gpu1-qwen4",
             "resolved_alias": "qwen4",
-            "pi_provider": "zeta-gpu1",
+            "pi_provider": "gpu1",
             "pi_model_arg": "qwen4",
             "model_id": "qwen4-35b-a3b",
             "base_url": "http://127.0.0.1:8014/v1",
@@ -567,9 +566,143 @@ def test_mid_session_raw_tool_call_leak_detection() -> None:
         "The file was never written (turn budget exhausted last round). "
         "I'll write it now.<tool_call> <function=bash>  cat > out.py"
     )
+    # Default backwards-compatible mode only triggers on 0 tool calls
     assert oe.detect_raw_tool_call_leak(leaked, ["read", "bash"]) is False
+    # Mid-session mode catches late-turn Qwen4 leaks even after earlier tool calls!
     assert oe.detect_raw_tool_call_leak(leaked, ["read", "bash"], allow_mid_session=True) is True
+    # Must NOT false-positive on code blocks or finished answers containing SUBAGENT_RECEIPT
     fenced = "Example snippet:\n```xml\n<tool_call><function=bash>ls</function></tool_call>\n```\nDone."
     assert oe.detect_raw_tool_call_leak(fenced, ["read"], allow_mid_session=True) is False
     with_receipt = f"{leaked}\nSUBAGENT_RECEIPT: status=DONE evidence=ok next=none"
     assert oe.detect_raw_tool_call_leak(with_receipt, ["read"], allow_mid_session=True) is False
+
+
+def test_verifier_bash_enabled_and_theater_guard_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Verifier & auditor presets enable read-only bash without write/edit
+    for r in ("verifier", "auditor"):
+        p = srv.ROLE_PRESETS[r]
+        assert p["read_only"] is True
+        assert p["allow_verify_bash"] is True
+        assert "bash" in p["pi_tools"] and "edit" not in p["pi_tools"] and "write" not in p["pi_tools"]
+        assert "bash" in p["omp_tools"] and "edit" not in p["omp_tools"] and "write" not in p["omp_tools"]
+
+    # Unit check on detect_verifier_theater
+    assert oe.detect_verifier_theater("verifier", "All checks look good. VERIFY_PASS", ["read", "grep"]) is True
+    assert oe.detect_verifier_theater("verifier", "All checks passed. VERIFY_PASS", ["read", "bash"]) is False
+    assert oe.detect_verifier_theater("verifier", "Static inspection only: STATIC_REVIEW_ONLY", ["read"]) is False
+    assert oe.detect_verifier_theater("implementer", "VERIFY_PASS", ["read"]) is False
+
+    # End-to-end 1-shot theater guard continuation in _execute_job_spec_sync
+    monkeypatch.setattr(srv, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(srv, "JOBS_PATH", tmp_path / "jobs.json")
+    monkeypatch.setattr(srv, "JOBS_LOCK_PATH", tmp_path / ".jobs.lock")
+    monkeypatch.setattr(srv, "LOGS_DIR", tmp_path / "logs")
+    monkeypatch.setattr(srv, "SESSIONS_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(srv, "SPECS_DIR", tmp_path / "specs")
+    monkeypatch.setattr(srv, "COMPLETIONS_LOG_PATH", tmp_path / "completions.jsonl")
+    monkeypatch.setattr(srv, "COMPLETIONS_LOCK_PATH", tmp_path / ".completions.lock")
+    monkeypatch.setattr(srv, "AGY_INBOX_PATH", tmp_path / "INBOX.md")
+    srv._ensure_state_dirs()
+
+    prompts_seen: List[str] = []
+
+    def fake_verify_turn(**kwargs: Any) -> Dict[str, Any]:
+        prompts_seen.append(kwargs["prompt_text"])
+        if len(prompts_seen) == 1:
+            return {
+                "status": "done",
+                "exit_code": 0,
+                "answer": "Read files. VERIFY_PASS",
+                "turns": 1,
+                "tool_calls": ["read"],
+                "usage": {},
+                "stop_reason": "stop",
+                "error": None,
+                "timeout_reason": None,
+                "partial_progress": None,
+                "turn_capped": False,
+                "session_path": kwargs["session_path"],
+                "next_omp_resume": None,
+            }
+        return {
+            "status": "done",
+            "exit_code": 0,
+            "answer": "Executed pytest --cache-clear -> 10 passed. VERIFY_PASS",
+            "turns": 2,
+            "tool_calls": ["bash"],
+            "usage": {},
+            "stop_reason": "stop",
+            "error": None,
+            "timeout_reason": None,
+            "partial_progress": None,
+            "turn_capped": False,
+            "session_path": kwargs["session_path"],
+            "next_omp_resume": None,
+        }
+
+    monkeypatch.setattr(srv, "_execute_single_backend_turn", fake_verify_turn)
+    spec = {
+        "job_id": "sub-verguard",
+        "role": "verifier",
+        "mode": "single",
+        "backend": "pi",
+        "read_only": True,
+        "cwd": str(tmp_path),
+        "log_path": str(tmp_path / "logs" / "sub-verguard.log"),
+        "meta_path": str(tmp_path / "logs" / "sub-verguard.meta.json"),
+        "session_path": str(tmp_path / "sessions" / "sub-verguard.jsonl"),
+        "timeout_s": 120,
+        "prompt": "Verify pytest passes",
+        "raw_task": "Verify pytest passes",
+        "effort": "high",
+        "topology": "qwen4_primary",
+        "max_continuations": 2,
+        "routing": {
+            "card_id": "gpu1-qwen4",
+            "resolved_alias": "qwen4",
+            "pi_provider": "gpu1",
+            "pi_model_arg": "qwen4",
+            "model_id": "qwen4-35b-a3b",
+            "base_url": "http://127.0.0.1:8014/v1",
+            "up": True,
+        },
+    }
+    res = srv._execute_job_spec_sync(spec)
+    assert res["status"] == "done"
+    assert res["continuations"] == 1
+    assert len(prompts_seen) == 2
+    assert "VERIFIER GUARD" in prompts_seen[1]
+    assert res["verifier_unexecuted_pass"] is False
+
+
+def test_verifier_png_mention_does_not_override_cross_card_exclusion() -> None:
+    # Regression test: when an auditor's worker answer mentions `.png` filenames in text,
+    # a cross-card verifier excluding `gpu2-flash` must STILL land on `gpu1-qwen4`!
+    engines = _mock_4card_engines()[:2]
+    chosen, trace = fs.select_fleet_card(
+        engines,
+        role="verifier",
+        mode="single",
+        topology="multi_card_spread",
+        task="Verify worker answer referencing /tmp/chart_dark.png and metrics.json.",
+        files=None,
+        exclude_card_ids=["gpu2-flash", "flash-next"],
+    )
+    assert chosen is not None
+    assert trace["requirements"]["needs_vision"] is False
+    assert chosen["card_id"] == "gpu1-qwen4"
+    assert trace["cross_card_independent"] is True
+
+    # Explicit image attachment in `files=[...]` STILL routes to vision card
+    chosen_v, trace_v = fs.select_fleet_card(
+        engines,
+        role="verifier",
+        mode="single",
+        topology="multi_card_spread",
+        task="Inspect attached plot",
+        files=["/tmp/chart_dark.png"],
+        exclude_card_ids=["gpu1-qwen4"],
+    )
+    assert chosen_v is not None
+    assert trace_v["requirements"]["needs_vision"] is True
+    assert chosen_v["card_id"] == "gpu2-flash"

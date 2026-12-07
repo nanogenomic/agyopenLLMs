@@ -72,6 +72,7 @@ from orchestrator_engine import (
     collect_subtree_job_ids,
     compute_in_flight_reservations,
     detect_raw_tool_call_leak,
+    detect_verifier_theater,
     format_job_tree_markdown,
     resolve_execution_mode,
 )
@@ -173,32 +174,36 @@ ROLE_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "verifier": {
         "read_only": True,
+        "allow_verify_bash": True,
         "tier_pref": "judge",
         "default_effort": "high",
         "default_timeout_s": 360,
         "default_max_turns": 20,
         "gestalt_max_tokens": 1100,
-        "pi_tools": "read,grep,find,ls",
-        "omp_tools": "read,grep,glob",
+        "pi_tools": "read,bash,grep,find,ls",
+        "omp_tools": "read,bash,grep,glob",
         "prompt_prefix": (
-            "Role: verifier (strictly read-only, no write/edit tools). Independently verify claims, outputs, "
-            "file states, and checks with targeted reads/greps (never unbounded root `find`), "
-            "and return your complete PASS/FAIL report directly in your Markdown response — never loop calling read when ready to answer."
+            "Role: verifier (read-only runtime verifier: read + bash tools enabled, NO edit/write tools, NEVER modify/create/delete repo files). "
+            "You MUST independently execute concrete runtime verification commands via `bash` (e.g., `pytest --cache-clear`, `python3 -c ...`, `sha256sum`, `git diff`) "
+            "before emitting `VERIFY_PASS` — never infer test results from `.pytest_cache` or hand-estimated math! "
+            "If runtime verification cannot be executed, explicitly emit `STATIC_REVIEW_ONLY` instead of `VERIFY_PASS`. "
+            "Return your complete PASS/FAIL report directly in Markdown."
         ),
     },
     "auditor": {
         "read_only": True,
+        "allow_verify_bash": True,
         "tier_pref": "judge",
         "default_effort": "high",
         "default_timeout_s": 360,
         "default_max_turns": 20,
         "gestalt_max_tokens": 1100,
-        "pi_tools": "read,grep,find,ls",
-        "omp_tools": "read,grep,glob",
+        "pi_tools": "read,bash,grep,find,ls",
+        "omp_tools": "read,bash,grep,glob",
         "prompt_prefix": (
-            "Role: auditor (strictly read-only, no write/edit tools). Perform a rigorous audit of correctness, "
-            "invariants, security, and edge cases using targeted reads/greps (never unbounded root `find`), "
-            "and return your complete report directly in your Markdown response — never loop calling read when ready to answer."
+            "Role: auditor (read-only runtime auditor: read + bash tools enabled, NO edit/write tools, NEVER modify/create/delete repo files). "
+            "Perform a rigorous audit of correctness, invariants, security, and edge cases using targeted reads and read-only `bash` checks "
+            "(`pytest --cache-clear`, `python3`, `sha256sum`; never unbounded root `find`), and emit `STATIC_REVIEW_ONLY` if runtime checks were not executed."
         ),
     },
     "implementer": {
@@ -1334,12 +1339,13 @@ def _execute_single_backend_turn(
                 disabled_tools = [
                     ga.BuiltinTools.CREATE_FILE,
                     ga.BuiltinTools.EDIT_FILE,
-                    ga.BuiltinTools.RUN_COMMAND,
                     ga.BuiltinTools.SCHEDULE,
                     ga.BuiltinTools.INVOKE_SUBAGENT,
                     ga.BuiltinTools.RUN_WORKFLOW,
                     ga.BuiltinTools.GENERATE_IMAGE,
                 ]
+                if not preset.get("allow_verify_bash"):
+                    disabled_tools.append(ga.BuiltinTools.RUN_COMMAND)
             cfg = ga.LocalOpenAIAgentConfig(
                 model=str(routing["model_id"]),
                 base_url=str(routing["base_url"]),
@@ -1561,9 +1567,17 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
 
     _mutate_jobs(_stamp_inline_pid)
 
+    preset = ROLE_PRESETS.get(role, {})
+    allow_verify_bash = bool(preset.get("allow_verify_bash"))
     git_before: Optional[Dict[str, str]] = None
-    if not read_only:
+    if not read_only or allow_verify_bash:
         git_before = _git_status_snapshot(work_dir)
+
+    warnings: List[str] = []
+    if read_only and not allow_verify_bash and done_check:
+        warnings.append(
+            f"read_only role `{role}` has no write/bash tools; done_check `{done_check[:80]}` may fail if it expects `{role}` to create files."
+        )
 
     env = _sanitized_worker_env(readonly=read_only)
     env["OMP_LOCAL_SUBAGENT_JOB_ID"] = job_id
@@ -1863,6 +1877,28 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
                 last_turn["error"] = f"done_check exception: {exc}"
                 break
 
+        # Anti-verifier-theater guard: never accept unexecuted `VERIFY_PASS` from a verifier/auditor
+        if (
+            not cancel_marker.is_file()
+            and st in ("done", "done_empty", "turn_cap")
+            and attempt < max_cont
+            and remaining_after > 25
+            and detect_verifier_theater(role, ans, all_tool_calls, done_check_passed=done_check_passed)
+        ):
+            continuations += 1
+            warnings.append("verifier_theater_recovery_triggered")
+            with log_path.open("a", encoding="utf-8") as lf:
+                lf.write(
+                    f"\n[verifier-theater-guard] `{job_id}` ({role}) claimed VERIFY_PASS with 0 bash executions; requesting runtime verification\n"
+                )
+            cur_prompt = (
+                "VERIFIER GUARD: You emitted `VERIFY_PASS` or claimed tests/checks passed WITHOUT running any `bash` verification command! "
+                "Do NOT infer runtime results from `.pytest_cache` or static reading alone. "
+                "Execute concrete read-only verification commands via `bash` now (`pytest --cache-clear`, `python3 -c ...`, `sha256sum`) "
+                "without modifying any files, OR explicitly emit `STATIC_REVIEW_ONLY` if runtime verification is not applicable."
+            )
+            continue
+
         needs_auto_cont = (
             st == "done_empty"
             or (
@@ -1904,6 +1940,23 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     file_sha16s = _collect_file_sha16s(work_dir, answer, git_before, read_only)
     output_sha16 = _sha16_file(log_path)
 
+    # Enforce read-only workspace integrity for bash-enabled verifiers/auditors
+    verifier_mutated_files: List[str] = []
+    if read_only and allow_verify_bash and git_before is not None:
+        git_after = _git_status_snapshot(work_dir)
+        for p_k, st_after in (git_after or {}).items():
+            if git_before.get(p_k) != st_after:
+                verifier_mutated_files.append(p_k)
+        if verifier_mutated_files:
+            warnings.append(f"verifier_mutated_workspace:{verifier_mutated_files[:5]}")
+            if status == "done":
+                status = "error"
+                err_msg = f"read-only verifier mutated workspace files: {verifier_mutated_files[:5]}"
+
+    verifier_unexecuted_pass = detect_verifier_theater(role, answer, tool_calls, done_check_passed=done_check_passed)
+    if verifier_unexecuted_pass:
+        warnings.append("verifier_unexecuted_pass_claim")
+
     result_meta: Dict[str, Any] = {
         "job_id": job_id,
         "status": status,
@@ -1916,6 +1969,9 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
         "usage": usage,
         "answer": answer,
         "error": err_msg,
+        "warnings": warnings or None,
+        "verifier_mutated_files": verifier_mutated_files or None,
+        "verifier_unexecuted_pass": verifier_unexecuted_pass if role in ("verifier", "auditor") else None,
         "timeout_reason": timeout_reason,
         "partial_progress": partial_progress,
         "session_path": resolved_session_path,
@@ -1943,7 +1999,7 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
                 f"Worker status: {status} (exit_code={exit_code})\n"
                 f"Worker answer:\n{answer[:6000]}\n"
                 f"File SHA-16s: {json.dumps(file_sha16s)}\n\n"
-                "Check any cited files or claims in cwd without modifying files. End with VERIFY_PASS or VERIFY_FAIL."
+                "Check any cited files or claims in cwd using read-only bash checks (`pytest --cache-clear`, `python3`, `sha256sum`) without modifying files. End with VERIFY_PASS, VERIFY_FAIL, or STATIC_REVIEW_ONLY."
             ),
             role="verifier",
             mode="single",
@@ -1955,7 +2011,7 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
             read_only=True,
             verify=False,
             session_id=None,
-            timeout_s=min(180, timeout_s),
+            timeout_s=min(360 if role in ("auditor", "orchestrator", "coordinator") else 300, timeout_s),
             batch_id=spec.get("batch_id"),
             parent_job_id=job_id,
             parent_lane=spec.get("agy_lane"),

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
 """Recursive Multi-Turn Orchestration & Multi-Card Subtree Manager (`orchestrator_engine.py`).
 
 Separates focused single-agent execution (`mode="single"`) from autonomous
@@ -113,6 +112,34 @@ def detect_raw_tool_call_leak(
         return False
     stripped = _FENCED_CODE_BLOCK_RE.sub("", txt)
     return bool(_MID_SESSION_TOOL_LEAK_RE.search(stripped))
+
+
+_VERIFIER_THEATER_ROLES = frozenset({"verifier", "auditor"})
+_VERIFY_PASS_CLAIM_RE = re.compile(
+    r"(?i)(?:\bVERIFY_PASS\b|\ball\s+(?:\d+\s+)?tests?\s+pass(?:ed)?\b|\bpytest\s+passed\b|\b100%\s+pass\b|\brc\s*=\s*0\b|\bexit\s+code\s*0\b)"
+)
+_STATIC_DISCLAIMER_RE = re.compile(r"(?i)\b(?:STATIC_REVIEW_ONLY|STATIC_REVIEW_PASS|not\s+executed|could\s+not\s+run|static\s+inspection\s+only)\b")
+
+
+def detect_verifier_theater(
+    role: str,
+    answer: str,
+    tool_calls: Sequence[str],
+    *,
+    done_check_passed: Optional[bool] = None,
+) -> bool:
+    """Return True if a verifier/auditor claims runtime VERIFY_PASS with zero bash execution."""
+    if (role or "").strip().lower() not in _VERIFIER_THEATER_ROLES:
+        return False
+    if done_check_passed is True:
+        return False
+    txt = (answer or "").strip()
+    if not txt or _STATIC_DISCLAIMER_RE.search(txt):
+        return False
+    if not _VERIFY_PASS_CLAIM_RE.search(txt):
+        return False
+    ran_bash = any(str(t).strip().lower() in ("bash", "run_command", "shell", "exec") for t in (tool_calls or []))
+    return not ran_bash
 
 
 def count_direct_and_descendant_children(
@@ -310,7 +337,7 @@ def build_orchestrator_protocol_block(
     max_waves: int,
     topology: str,
     fleet_budget: Optional[Dict[str, Any]] = None,
-    cli_bin: str = "local-subagent-ctl",
+    cli_bin: str = "$HOME/.local/bin/local-subagent-ctl",
 ) -> str:
     """Generate concise, actionable multi-wave orchestration instructions for `mode="orchestrate"`."""
     budget = fleet_budget or {}

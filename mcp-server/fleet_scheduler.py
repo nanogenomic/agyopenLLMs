@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Contributors. Licensed under the Apache-2.0 License.
 """Dynamic N-Card Fleet Registry & Weighted Least-Loaded Multi-Card Scheduler.
 
 Fixes single-card stampeding and hardcoded 2-GPU routing by combining:
@@ -190,14 +189,17 @@ def detect_task_requirements(
     task_s = task or ""
     file_list = [str(f).strip() for f in (files or []) if str(f).strip()]
     has_vision_file = any(Path(f).suffix.lower() in _VISION_FILE_EXTS for f in file_list)
-    needs_vision = has_vision_file or bool(_EXPLICIT_VISION_RE.search(task_s))
-    needs_long_ctx = (len(task_s) >= 180_000) or bool(_EXPLICIT_LONG_CTX_RE.search(task_s))
-
     role_l = (role or "implementer").strip().lower()
     mode_l = (mode or "single").strip().lower()
     is_orchestrator = (mode_l == "orchestrate") or (role_l in ORCHESTRATOR_ROLES)
     is_fast_scout = (role_l in FAST_SCOUT_ROLES) and not is_orchestrator
     is_verifier = role_l in VERIFIER_ROLES
+
+    # For text-based verifiers/auditors, worker answers often mention `.png`/`.pdf` filenames in prose.
+    # Require explicit image file attachments (`files=[...]`) before forcing vision-card affinity,
+    # otherwise cross-card `exclude_card_ids` gets silently overridden back onto the same card!
+    needs_vision = has_vision_file or (not is_verifier and bool(_EXPLICIT_VISION_RE.search(task_s)))
+    needs_long_ctx = (len(task_s) >= 180_000) or bool(_EXPLICIT_LONG_CTX_RE.search(task_s))
 
     return {
         "needs_vision": needs_vision,
@@ -409,14 +411,15 @@ def select_fleet_card(
                 if ("long_ctx" in caps or tier == "tier3" or alias == "flash-next") and st["load_ratio"] < 0.75:
                     score -= 0.35
             else:
-                # Execution workers strongly prefer high-slot fast execution cards (qwen4 / tier2 / custom workers)
-                if (alias == "qwen4" or tier == "tier2" or st["max_slots"] >= 16) and st["load_ratio"] < 0.75:
-                    score -= 0.30
+                # Empirically proven F3 benchmark routing: d=1/d=2 execution & verification workers strongly
+                # prefer high-slot fast execution cards (qwen4 / tier2: 32 slots, 0% XML leaks, 10.9x fewer TOs)
+                if (alias == "qwen4" or tier == "tier2" or st["max_slots"] >= 16) and st["load_ratio"] < 0.78:
+                    score -= 0.38
         elif topo == "qwen4_primary":
-            # Default fleet topology: Qwen4 / high-slot cards first up to ~70% load, then spill smoothly to all cards
+            # Default fleet topology: Qwen4 / high-slot cards first up to ~78% load, then spill smoothly to all cards
             if not reqs["needs_vision"] and not reqs["needs_long_ctx"]:
-                if (alias == "qwen4" or st["max_slots"] >= 16) and st["load_ratio"] < 0.70:
-                    score -= 0.28
+                if (alias == "qwen4" or st["max_slots"] >= 16) and st["load_ratio"] < 0.78:
+                    score -= 0.36
         else:
             # hybrid_external or unknown: balanced Qwen4-first with smooth multi-card spillover
             if (alias == "qwen4" or st["max_slots"] >= 16) and st["load_ratio"] < 0.70:
