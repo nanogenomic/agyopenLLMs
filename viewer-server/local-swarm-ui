@@ -10233,6 +10233,59 @@ def _handle_standalone_mcp_tool(name: str, args: dict[str, Any], engine: Any) ->
         cmd.extend(["gestalt", "--lane-id", str(a.get("lane_id") or ""), "--query", str(a.get("query") or "")])
     elif nm == "local_swarm_gestalt_update":
         cmd.extend(["gestalt-update", "--scope", str(a.get("scope") or "cluster"), "--content", str(a.get("content") or ""), "--lane-id", str(a.get("lane_id") or "")])
+    elif nm == "local_swarm_adaptive_routing":
+        act = str(a.get("action") or "status").strip().lower()
+        lane8 = (str(a.get("lane") or "").strip() or "default")[:8]
+        route_bin = os.environ.get("OPENSWARM_FLEET_ROUTE_BIN", "fleet-route")
+        resolved_bin = route_bin if ("/" in route_bin and Path(route_bin).is_file()) else shutil.which(route_bin)
+        priors_path = Path(
+            os.environ.get(
+                "OPENSWARM_PRIORS_PATH",
+                str(Path.home() / ".local" / "state" / "openswarm" / "adaptive_priors.json"),
+            )
+        )
+        presets = [
+            "optimal_adaptive",
+            "neon_collaborative",
+            "pure_local_cooperative",
+            "interleaved_midthink",
+            "hyperthink_rigorous",
+            "fast_scout",
+        ]
+        if act == "status":
+            res: dict[str, Any] = {"ok": True, "action": "status", "lane": lane8, "available_presets": presets}
+            if priors_path.is_file():
+                try:
+                    pd = json.loads(priors_path.read_text(encoding="utf-8", errors="replace"))
+                    res["priors_updated_utc"] = pd.get("updated_utc") or pd.get("generated_utc")
+                    res["priors_jobs_mined"] = pd.get("total_jobs_scanned") or pd.get("total_jobs") or pd.get("jobs_mined")
+                    res["degraded_buckets"] = pd.get("degraded_buckets") or []
+                    res["priors_summary"] = pd.get("buckets") or pd.get("summary") or {}
+                except Exception as exc:
+                    res["priors_error"] = str(exc)
+            if resolved_bin:
+                try:
+                    p = subprocess.run([resolved_bin, "policy", "show", "--lane", lane8], capture_output=True, text=True, timeout=8, check=False)
+                    if p.returncode == 0 and p.stdout.strip():
+                        res["policy"] = json.loads(p.stdout.strip())
+                except Exception as exc:
+                    res["policy_error"] = str(exc)
+            return res
+        if not resolved_bin:
+            return {"ok": False, "error": f"fleet-route not found ({route_bin})"}
+        if act == "decide":
+            pmode = "local" if str(a.get("parent_mode") or "neon").strip().lower() == "local" else "neon"
+            t_str = (str(a.get("task") or "").strip() or "Execute task autonomously with verification")[:1000]
+            cmd = [resolved_bin, "decide", "--lane", lane8, "--parent-mode", pmode, "--task", t_str, "--json"]
+        elif act == "preset":
+            pval = str(a.get("preset") or "optimal_adaptive").strip()
+            if pval not in presets:
+                return {"ok": False, "error": f"Unknown preset: {pval}"}
+            cmd = [resolved_bin, "policy", "preset", "--lane", lane8, "--preset", pval, "--sync-gestalt"]
+        elif act == "reset":
+            cmd = [resolved_bin, "policy", "reset", "--lane", lane8]
+        else:
+            return {"ok": False, "error": f"Unsupported action: {act}"}
     elif nm == "local_cascade_route":
         return {"ok": True, "tier": "tier2", "recommended_model": "qwen4-35b-a3b", "recommended_model_id": "qwen4", "score": 0.9, "route_us": 150, "reason": "Standalone browser deck route"}
     else:
@@ -10272,6 +10325,11 @@ STANDALONE_APP_SHELL_HTML = r"""<!doctype html>
   <div id="bridge-toast"></div>
   <script>
     const frame = document.getElementById("swarm-frame");
+    if (window.location.search) {
+      frame.src = "/dashboard.html" + window.location.search;
+    }
+    const _sp = new URLSearchParams(window.location.search);
+    const _hostLane = _sp.get("lane") || _sp.get("conv") || _sp.get("conversationId") || "";
     const toast = document.getElementById("bridge-toast");
     let toastTimer = null;
     function showToast(msg) {
@@ -10291,7 +10349,7 @@ STANDALONE_APP_SHELL_HTML = r"""<!doctype html>
           protocolVersion: (params && params.protocolVersion) || "2026-01-26",
           hostInfo: { name: "standalone-browser-deck", version: "2.2.0" },
           hostCapabilities: { serverTools: {}, message: { text: {} }, updateModelContext: { text: {} } },
-          hostContext: { theme: "dark" },
+          hostContext: { theme: "dark", conversationId: _hostLane || undefined },
         });
       } else if (method === "tools/call") {
         try {

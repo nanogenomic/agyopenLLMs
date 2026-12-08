@@ -1325,6 +1325,50 @@ html, body, #root {
   padding-right: 4px;
 }
 
+.composer-advanced-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--border-subtle);
+}
+
+.behavior-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: rgba(16, 185, 129, 0.06);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  font-size: 11px;
+}
+
+.why-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-reopen-edge {
+  position: sticky;
+  left: 0;
+  z-index: 25;
+  flex-shrink: 0;
+}
+
 .swarm-section-box {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
@@ -2146,7 +2190,7 @@ html, body, #root {
 .lr-cli-badge.is-codex { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.38); }
 .lr-cli-badge.is-localcli { background: rgba(167, 139, 250, 0.16); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.4); }
 
-@media (max-width: 720px) {
+@media (max-width: 860px) {
   .sidebar {
     position: absolute;
     z-index: 40;
@@ -2154,5 +2198,14 @@ html, body, #root {
     top: 0;
     bottom: 0;
     box-shadow: 8px 0 30px rgba(0, 0, 0, 0.6);
+  }
+  .ws-header {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .ws-head-left, .ws-head-right {
+    min-width: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
   }
 }

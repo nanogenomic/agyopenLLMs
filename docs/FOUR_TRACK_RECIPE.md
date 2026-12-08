@@ -54,6 +54,6 @@ local-four-track quick \
   - `track_3_midthink_speedup` (`midthink`, `flash-next`, `low` + Python fork): `4.07s`, exact math verified, `done`
   - **Wave-0 Compute Speedup:** **`2.13x`** (`16.48s` sequential work compressed to `7.74s` max track)
 - **Wave 1 (Cross-Card Independent Verifier):**
-  - `track_4_cross_card_verify` (`verifier`, `flash-next`, `low`, `exclude_card_ids=["zeta-8014"]`): `62.67s` (`-29.2%` faster than `medium` `88.57s`), independently verified `sha256sum`, `git status`, `grep -n` line offsets, live `pytest --cache-clear`, and Python math — **`VERIFY_PASS`**
+  - `track_4_cross_card_verify` (`verifier`, `flash-next`, `low`, `exclude_card_ids=["gpu-primary-8014"]`): `62.67s` (`-29.2%` faster than `medium` `88.57s`), independently verified `sha256sum`, `git status`, `grep -n` line offsets, live `pytest --cache-clear`, and Python math — **`VERIFY_PASS`**
 - **Gate-4 Deterministic Proof:** `3/3` Golden Paths LOCKED (`rc=0`, `3.25s`)
 - **Regression Suite:** `26/26` tests passing (`tests/test_four_track_harness.py` + `tests/test_multicard_orchestration.py` + `tests/test_universal_cli_and_rollup.py`)

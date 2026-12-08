@@ -30,7 +30,7 @@ xvfb-run -a local-swarm-app --no-sandbox --disable-gpu
 
 1. Open an SSH tunnel to remote GPU host forwarding `local-swarm-ui` (`:8791`):
    ```bash
-   ssh -N -L 8791:127.0.0.1:8791 alpha
+   ssh -N -L 8791:127.0.0.1:8791 <gpu-host>
    ```
 2. Copy or sync `./electron-app` to your Mac (without `node_modules`), install Electron/esbuild, build, and launch in Remote HTTP mode:
    ```bash

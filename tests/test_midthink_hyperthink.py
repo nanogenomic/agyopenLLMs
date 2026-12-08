@@ -71,7 +71,7 @@ def test_readonly_bash_oracle_guard(cmd: str, expected_safe: bool):
 
 
 def test_lean4_axle_proprietary_guard_blocks_private_strings():
-    res = mt._execute_lean4_axle("theorem avammune_secret : True := by trivial")
+    res = mt._execute_lean4_axle("theorem proprietary_org_secret : True := by trivial")
     assert res["ok"] is False
     assert "proprietary" in res["output"].lower()
 

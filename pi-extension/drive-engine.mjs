@@ -236,7 +236,7 @@ function stripFenced(text) {
 }
 
 const RAW_TOOL_CALL_RE = /(?:<\s*tool_call\b|<\s*function\s*=\s*[a-zA-Z0-9_-]+|<\s*parameter\s*=\s*[a-zA-Z0-9_-]+|"tool_call"\s*:\s*\{)/i;
-const PARTIAL_COMPLETION_RE = /(?:\b(?:just\s+)?say\s+the\s+word\b|\blet\s+me\s+know\s+if\s+you\s+(?:want|would\s+like)\b|\bwould\s+you\s+like\s+me\s+to\b|\bnot\s+yet\s+(?:verified|tested|run)\b|\bpartially\s+(?:implemented|complete|done)\b|^\s*(?:next\s+steps|remaining\s+steps|todo)\s*:)/im;
+const PARTIAL_COMPLETION_RE = /(?:\b(?:just\s+)?say\s+the\s+word\b|\blet\s+me\s+know\s+if\s+you\s+(?:want|would\s+like)\b|\bwould\s+you\s+like\s+me\s+to\b|\bnot\s+yet\s+(?:verified|tested|run)\b|\bpartially\s+(?:implemented|complete|done)\b|^\s*(?:next\s+steps|remaining\s+steps|todo)\s*:|\bunless\s+you\s+want\s+to\s+greenlight\b|\bready\s+to\s+kick\s+off\b|\bstanding\s+by(?:\s+for\s+(?:your|the)\s+go-ahead)?\b|\bwant\s+me\s+to\b|\boption\s+[1a]\b[^.!?\n]{1,90}\bor\b[^.!?\n]{1,40}\boption\s+[2b]\b)/im;
 const VERIFY_CMD_RE = /\b(?:pytest|py_compile|python3?\s+-m\s+(?:pytest|unittest|py_compile)|node\s+test[-_]|bun\s+test|npm\s+test|pnpm\s+test|yarn\s+test|cargo\s+test|go\s+test|tsc\b|mypy\b|ruff\b|flake8\b|make\s+test|bash\s+-n|ml-deep-kernel-scan|git\s+diff\s+--check|done[-_]check)\b/i;
 const EDIT_TOOL_NAMES = new Set(['edit', 'write', 'apply_patch', 'edit_file', 'write_file', 'str_replace', 'notebook_edit']);
 
@@ -275,6 +275,12 @@ export async function evaluateBeforeSettle({
   if (effMode === 'off') return { continue: false, kind: 'bypass', reason: 'drive off' };
   if (['complete', 'canceled', 'superseded', 'paused'].includes(goalStatus)) {
     return { continue: false, kind: 'bypass', reason: `goal ${goalStatus}` };
+  }
+  if (!hadUnverifiedEdits && /\[DONE_QA\]/.test(String(lastAssistantText || ''))) {
+    return { continue: false, kind: 'done_qa_marker', reason: 'explicit [DONE_QA] with zero unverified edits' };
+  }
+  if (!hadUnverifiedEdits && /\[AWAITING_HUMAN_GATE\]/.test(String(lastAssistantText || ''))) {
+    return { continue: false, kind: 'awaiting_human_gate', reason: 'explicit [AWAITING_HUMAN_GATE] pause' };
   }
 
   if (hasRawToolCallLeak(lastAssistantText) && forcedCount < maxForced) {

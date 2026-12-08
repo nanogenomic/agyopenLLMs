@@ -48,7 +48,7 @@ def build_ephemeral_goal_gestalt_anchor(
     obj_s = re.sub(r"\s+", " ", str(objective or "")).strip()[:220]
     chk_s = re.sub(r"\s+", " ", str(done_check or "")).strip()[:220]
     lines = [
-        f"<live_anchor role=\"{role}\" wave=\"{max(1, int(wave_idx))}\">",
+        f'<live_anchor role="{role}" wave="{max(1, int(wave_idx))}">',
         f"North-Star Objective: {obj_s}",
     ]
     if last_status:

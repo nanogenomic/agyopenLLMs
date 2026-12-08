@@ -753,20 +753,39 @@ let rightSelection: RightSelection = "lanes_rollup";
 let detailViewMode: DetailViewMode = "lane_stream";
 let laneStreamFilter: LaneStreamFilter = "all";
 let laneStreamAgentFilter = "all";
-let laneStreamNewestFirst = true;
+let laneStreamNewestFirst = false;
+let laneStreamCompact = false;
 let laneRosterShowAll = false;
 let allLanesFilter: AllLanesFilter = "all";
 let allLanesRollup: AllLanesRollupResponse | null = null;
 let allLanesLoading = false;
+let threadsLoaded = false;
+let hostConvId = "";
 let sidebarFilter: SidebarFilter = "all";
 let searchQuery = "";
 let showSmokeTests = false;
-let sidebarCollapsed = false;
+let sidebarCollapsed = typeof window !== "undefined" && window.innerWidth < 860;
 let standaloneCollapsed = false;
 let swarmRosterFilter = "all";
 let showAllThinking = false;
-type TopologyPreset = "multi-card" | "qwen4-first" | "cooperative" | "qwen4-orch-fn-subs" | "hybrid-external" | "custom";
-let topologyPreset: TopologyPreset = "multi-card";
+type TopologyPreset =
+  | "cooperative"
+  | "adaptive-optimal"
+  | "midthink"
+  | "hyperthink"
+  | "multi-card"
+  | "qwen4-first"
+  | "single-worker"
+  | "master-router"
+  | "qwen4-orch-fn-subs"
+  | "hybrid-external"
+  | "custom";
+let topologyPreset: TopologyPreset = "cooperative";
+let advancedDrawerOpen = false;
+let behaviorDrawerOpen = false;
+let adaptiveStatus: Record<string, any> | null = null;
+let adaptiveDecision: Record<string, any> | null = null;
+let adaptiveBusy = false;
 let fastPollBusy = false;
 let fastPollTimer: number | null = null;
 
@@ -809,17 +828,17 @@ const fallbackThreads: FallbackThread[] = [];
 // Composer state
 let composerText = "";
 let composerMode: "reply" | "spawn_child" | "new_chat" = "new_chat";
-let compExecMode: "auto" | "orchestrate" | "single" | "midthink" = "auto";
-let compModel = "auto";
-let compEffort = "auto";
+let compExecMode: "auto" | "orchestrate" | "single" | "midthink" = "orchestrate";
+let compModel = "flash-next";
+let compEffort = "medium";
 let compBackend = "pi";
-let compRole = "coordinator";
-let compSubModel = "auto";
-let compSubEffort = "auto";
-let compSubBackend = "auto";
+let compRole = "orchestrator";
+let compSubModel = "qwen4";
+let compSubEffort = "high";
+let compSubBackend = "pi";
 let compMaxChildren = 16;
-let compVerify = false;
-let compCwd = "~";
+let compVerify = true;
+let compCwd = ".";
 let caBaseUrl = "http://127.0.0.1:8014/v1";
 let caModel = "qwen4-35b-a3b";
 let caProtocol: "openai" | "anthropic" = "openai";
@@ -853,7 +872,7 @@ let swarmRole = "reviewer";
 let swarmConcurrency = 4;
 let swarmMaxChildren = 16;
 let swarmMaxWaves = 6;
-let swarmCwd = "~";
+let swarmCwd = ".";
 let swarmVerify = false;
 let swarmAttachCurrentParent = true;
 let isSpawningSwarm = false;
@@ -1027,7 +1046,10 @@ function renderCardStreamActions(p: StreamPayload): string {
 // Data Fetchers
 // ---------------------------------------------------------------------------
 async function loadThreads(silent = true): Promise<void> {
-  if (legacyMode) return;
+  if (legacyMode) {
+    threadsLoaded = true;
+    return;
+  }
   try {
     const res = await callToolBounded("local_swarm_threads", {
       source: "all",
@@ -1049,6 +1071,8 @@ async function loadThreads(silent = true): Promise<void> {
     if (!silent) {
       lastError = `Failed to load threads: ${err instanceof Error ? err.message : String(err)}`;
     }
+  } finally {
+    threadsLoaded = true;
   }
 }
 
@@ -1308,10 +1332,85 @@ function isComposerOrchestrating(): boolean {
 }
 
 function topologyForBackend(preset: TopologyPreset = topologyPreset): string {
-  if (preset === "cooperative") return "cooperative_dual";
+  if (preset === "cooperative" || preset === "master-router") return "cooperative_dual";
   if (preset === "hybrid-external") return "hybrid_external";
   if (preset === "qwen4-first") return "qwen4_primary";
   return "multi_card_spread";
+}
+
+function getActiveLane8(): string {
+  const lane = hostConvId || resolveCurrentAgyLaneId();
+  return (lane || "default").slice(0, 8);
+}
+
+async function refreshAdaptiveRouting(taskOverride?: string): Promise<void> {
+  if (legacyMode || adaptiveBusy) return;
+  adaptiveBusy = true;
+  try {
+    const lane = getActiveLane8();
+    const task = (taskOverride ?? (composerText.trim() || selectedDetail?.thread?.title || "Execute task cleanly")).slice(0, 800);
+    const [stRes, decRes] = await Promise.all([
+      callToolBounded("local_swarm_adaptive_routing", { action: "status", lane }).catch(() => null),
+      callToolBounded("local_swarm_adaptive_routing", {
+        action: "decide",
+        lane,
+        parent_mode: "neon",
+        task,
+      }).catch(() => null),
+    ]);
+    if (stRes?.structuredContent && stRes.structuredContent.ok !== false) {
+      adaptiveStatus = stRes.structuredContent;
+    }
+    if (decRes?.structuredContent && decRes.structuredContent.ok !== false) {
+      adaptiveDecision = decRes.structuredContent;
+    }
+    renderComposerControls();
+  } catch {
+    /* fail-open */
+  } finally {
+    adaptiveBusy = false;
+  }
+}
+
+async function applyAdaptivePreset(preset: string): Promise<void> {
+  if (legacyMode) return;
+  try {
+    const lane = getActiveLane8();
+    const res = await callToolBounded("local_swarm_adaptive_routing", {
+      action: preset === "reset" ? "reset" : "preset",
+      lane,
+      preset: preset === "reset" ? "" : preset,
+    });
+    const sc = res?.structuredContent;
+    if (sc && sc.ok !== false) {
+      showToast(`Behavior policy updated: ${sc.preset || preset}`);
+      await refreshAdaptiveRouting();
+    } else if (sc?.error) {
+      showToast(`Behavior update notice: ${String(sc.error).slice(0, 90)}`);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function startMasterFleetRouter(): void {
+  rightSelection = "new_chat";
+  activeView = "workspace";
+  selectedSource = "";
+  selectedThreadId = "";
+  selectedDetail = null;
+  composerMode = "new_chat";
+  applyTopologyPreset("master-router", true);
+  composerText =
+    "Act as Master Fleet Router: run parallel cross-lane reviews across active AGY lanes using agy-conv-bridge + fleet-autodrive + gpusched, summarize verified gaps, and dispatch prioritized fixes via Orchee / local-to-agy-push without touching protected chats or running GPU trainers.";
+  stickToBottom = true;
+  renderWorkspaceParts();
+  const ta = document.getElementById("composer-ta") as HTMLTextAreaElement | null;
+  if (ta) {
+    ta.value = composerText;
+    ta.focus();
+  }
+  void refreshAdaptiveRouting(composerText);
 }
 
 function applyTopologyPreset(preset: TopologyPreset, syncModal = true): void {
@@ -1324,6 +1423,7 @@ function applyTopologyPreset(preset: TopologyPreset, syncModal = true): void {
     compSubModel = "qwen4";
     compSubEffort = "high";
     compSubBackend = "pi";
+    compVerify = true;
     if (syncModal) {
       swarmOrchModel = "flash-next";
       swarmOrchEffort = "medium";
@@ -1331,8 +1431,62 @@ function applyTopologyPreset(preset: TopologyPreset, syncModal = true): void {
       swarmEffort = "high";
       swarmSubBackend = "pi";
       swarmRole = "implementer";
+      swarmVerify = true;
     }
-    showToast("Topology: Cooperative (FN 2M Orch → Q4 High Subs)");
+    showToast("Strategy: Cooperative Dual (FN 2M Orch → Q4 High Subs + Verify)");
+  } else if (preset === "adaptive-optimal") {
+    compModel = String(adaptiveDecision?.plan?.model || "auto");
+    compEffort = String(adaptiveDecision?.plan?.effort || "auto");
+    compRole = String(adaptiveDecision?.plan?.role || "orchestrator");
+    compExecMode = adaptiveDecision?.plan?.subcmd === "midthink" ? "midthink" : "orchestrate";
+    compSubModel = "qwen4";
+    compSubEffort = "high";
+    compSubBackend = "pi";
+    compVerify = true;
+    void applyAdaptivePreset("optimal_adaptive");
+    showToast("Strategy: Adaptive Optimal (fleet-route empirical priors)");
+  } else if (preset === "midthink") {
+    compModel = "flash-next";
+    compEffort = "medium";
+    compRole = "orchestrator";
+    compExecMode = "midthink";
+    compSubModel = "qwen4";
+    compSubEffort = "high";
+    compSubBackend = "pi";
+    compVerify = true;
+    void applyAdaptivePreset("interleaved_midthink");
+    showToast("Strategy: Interleaved Mid-Think (FN <-> Q4 + Python/Bash Oracles)");
+  } else if (preset === "hyperthink") {
+    compModel = "flash-next";
+    compEffort = "xhigh";
+    compRole = "orchestrator";
+    compExecMode = "midthink";
+    compSubModel = "qwen4";
+    compSubEffort = "xhigh";
+    compSubBackend = "pi";
+    compVerify = true;
+    void applyAdaptivePreset("hyperthink_rigorous");
+    showToast("Strategy: Hyper-Think v2 (K-Branch + Cross-Card Critic)");
+  } else if (preset === "single-worker") {
+    compModel = "qwen4";
+    compEffort = "high";
+    compRole = "implementer";
+    compExecMode = "single";
+    compSubModel = "auto";
+    compSubEffort = "auto";
+    compSubBackend = "auto";
+    compVerify = true;
+    showToast("Strategy: Single Local Worker (No subagent fan-out)");
+  } else if (preset === "master-router") {
+    compModel = "flash-next";
+    compEffort = "medium";
+    compRole = "orchestrator";
+    compExecMode = "orchestrate";
+    compSubModel = "qwen4";
+    compSubEffort = "high";
+    compSubBackend = "pi";
+    compVerify = true;
+    showToast("Strategy: Master Fleet Router (Parallel Lane Audit + Dispatch)");
   } else if (preset === "qwen4-orch-fn-subs") {
     compModel = "qwen4";
     compEffort = "high";
@@ -1365,7 +1519,7 @@ function applyTopologyPreset(preset: TopologyPreset, syncModal = true): void {
       swarmEffort = "high";
       swarmSubBackend = "pi";
     }
-    showToast("Topology: Qwen4-First (Q4 High Orch → Q4 High Subs)");
+    showToast("Strategy: Fast Parallel Qwen4 (32 Slots)");
   } else if (preset === "hybrid-external") {
     compModel = "auto";
     compEffort = "high";
@@ -1381,7 +1535,7 @@ function applyTopologyPreset(preset: TopologyPreset, syncModal = true): void {
       swarmEffort = "high";
       swarmSubBackend = "pi";
     }
-    showToast("Topology: Hybrid + External (Codex/Claude/Grok + Local Subs)");
+    showToast("Strategy: Hybrid External (Codex/Grok + Local Subs)");
   } else if (preset === "multi-card") {
     compModel = "auto";
     compEffort = "auto";
@@ -1397,7 +1551,7 @@ function applyTopologyPreset(preset: TopologyPreset, syncModal = true): void {
       swarmEffort = "auto";
       swarmSubBackend = "auto";
     }
-    showToast("Topology: Multi-Card Spread (Auto Orch + Subs)");
+    showToast("Strategy: Multi-Card Spread (Auto-Balance Healthy GPUs)");
   }
 }
 
@@ -1568,6 +1722,9 @@ function selectThread(source: string, threadId: string, initialMode?: DetailView
   stickToBottom = detailViewMode !== "lane_stream";
   showNewOutputPill = false;
   lastRenderedStreamKey = "";
+  if (typeof window !== "undefined" && window.innerWidth < 860) {
+    sidebarCollapsed = true;
+  }
 
   if (legacyMode) {
     composerMode = "reply";
@@ -1659,7 +1816,7 @@ async function handleSendComposer(): Promise<void> {
         verify: compVerify,
         topology: topologyForBackend(),
         include_gestalt: true,
-        cwd: compCwd.trim() || "~",
+        cwd: compCwd.trim() || ".",
         timeout_s: 600,
       };
       if (compBackend === "custom-api") {
@@ -1742,7 +1899,7 @@ async function handleLegacySend(promptText: string): Promise<void> {
     const res = await callToolBounded("local_agent_run", {
       task: promptText,
       model: compModel,
-      cwd: compCwd.trim() || "~",
+      cwd: compCwd.trim() || ".",
       backend: compBackend === "agy-sdk" ? "agy-sdk" : "pi",
       timeout_s: 240,
     });
@@ -1848,7 +2005,7 @@ async function handleSpawnSwarmSubmit(): Promise<void> {
     try {
       const args: Record<string, unknown> = {
         objective: obj,
-        cwd: swarmCwd.trim() || "~",
+        cwd: swarmCwd.trim() || ".",
         topology: topologyForBackend(),
         model: swarmOrchBackend === "custom-api" ? caModel.trim() || "custom-model" : swarmOrchModel,
         effort: swarmOrchEffort,
@@ -1899,7 +2056,7 @@ async function handleSpawnSwarmSubmit(): Promise<void> {
   try {
     if (legacyMode) {
       const res = await callToolBounded("local_agent_fanout", {
-        tasks: lines.map((t, i) => ({ id: `w${i + 1}`, task: t, cwd: swarmCwd || "~" })),
+        tasks: lines.map((t, i) => ({ id: `w${i + 1}`, task: t, cwd: swarmCwd || "." })),
         model: swarmModel,
         max_parallel: Math.min(6, Math.max(1, swarmConcurrency)),
         timeout_s: 300,
@@ -1940,7 +2097,7 @@ async function handleSpawnSwarmSubmit(): Promise<void> {
         model: swarmBackend === "custom-api" ? caModel.trim() || "custom-model" : swarmModel,
         effort: swarmEffort,
         backend: swarmBackend,
-        cwd: swarmCwd.trim() || "~",
+        cwd: swarmCwd.trim() || ".",
       })),
       concurrency: Math.max(1, Math.min(24, Number(swarmConcurrency) || 4)),
       default_model: swarmBackend === "custom-api" ? caModel.trim() || "custom-model" : swarmModel,
@@ -2373,7 +2530,9 @@ function renderSidebarList(): void {
 
   box.innerHTML =
     !agyTreeHtml && !standaloneHtml
-      ? `<div class="empty-state" style="padding:14px 6px">No matching threads. Click <strong>+ New Local Chat</strong> or adjust filter!</div>`
+      ? !threadsLoaded
+        ? `<div class="empty-state" style="padding:14px 6px">Loading fleet threads…</div>`
+        : `<div class="empty-state" style="padding:14px 6px">No matching threads. Click <strong>+ New Local Chat</strong> or adjust filter!</div>`
       : `${agyTreeHtml}${standaloneHtml}`;
 
   const pinnedLanes = document.getElementById("btn-lanes-rollup-pinned");
@@ -2436,7 +2595,7 @@ function renderRightHeader(): void {
               <span class="dot"></span>${esc(sum?.up_required ?? "-")}/${esc(sum?.total_required ?? "-")} Core UP
             </span>
           </div>
-          <div class="ws-subrow">Local GPU1/GPU2 + Auxiliary Serving · $0 Cloud Quota</div>
+          <div class="ws-subrow">Zeta GPU1/GPU2 + Delta LFM3/VL · $0 Cloud Quota</div>
         </div>
       </div>
       <div class="ws-head-right">
@@ -2530,7 +2689,7 @@ function renderRightHeader(): void {
 
   el.innerHTML = `
     <div class="ws-head-left">
-      <button type="button" class="btn btn-sm" id="btn-toggle-sb" title="Toggle Sidebar">☰</button>
+      <button type="button" class="btn btn-sm sb-reopen-edge" id="btn-toggle-sb" title="Toggle Sidebar">${sidebarCollapsed ? "☰ Lanes" : "☰"}</button>
       <div class="ws-title-group">
         <div class="ws-title-row">
           <span class="ws-title" title="${esc(title)}">${esc(title)}</span>
@@ -3569,6 +3728,7 @@ function renderLaneStreamHtml(
             ? `<button type="button" class="btn-mini is-on" data-lane-agent="all">✕ ${esc(activeAgentObj.title.slice(0, 26))}</button>`
             : ""
         }
+        <button type="button" class="btn-mini" data-lane-compact="toggle" title="Toggle Full vs Compact outputs">${laneStreamCompact ? "Compact (340c)" : "Full Output"}</button>
         <button type="button" class="btn-mini" data-lane-sort="toggle" title="Toggle stream order">${laneStreamNewestFirst ? "Newest First ▾" : "Chronological ▴"}</button>
       </div>
     </div>`;
@@ -3582,7 +3742,9 @@ function renderLaneStreamHtml(
           .map((ev) => {
             const expKey = `ls_ev:${ev.key}`;
             const isExp = expandedCollapseIds.has(expKey);
-            const isLong = ev.text.length > 360 || ev.text.split("\n").length > 5;
+            const isLong = laneStreamCompact
+              ? ev.text.length > 360 || ev.text.split("\n").length > 5
+              : ev.text.length > 6000 || ev.text.split("\n").length > 80;
             const kindCls =
               ev.isError
                 ? "ev-err"
@@ -3595,7 +3757,7 @@ function renderLaneStreamHtml(
                 : ev.kind === "peer"
                 ? "ev-peer"
                 : "ev-sub";
-            const previewText = isExp || !isLong ? ev.text : ev.text.slice(0, 340).trimEnd() + "…";
+            const previewText = isExp || !isLong ? ev.text : ev.text.slice(0, laneStreamCompact ? 340 : 5600).trimEnd() + "…";
             const tokChip =
               typeof ev.tokS === "number" && ev.tokS > 0
                 ? `<span class="toks-badge" style="font-size:10px">⚡ ${ev.tokS.toFixed(0)} t/s</span>`
@@ -3733,7 +3895,7 @@ function renderRightStream(forceScrollBottom = false): void {
       const ls = selectedDetail?.live_stream;
       const aws = selectedDetail?.active_worker_streams || [];
       const awsSig = aws.map((w) => `${w.id}:${w.thinking.length}:${w.text.length}:${w.active_tool}:${w.live_tok_s ?? ""}`).join("|");
-      newKey = `lstream:${selectedThreadId}:${lr?.total_agents ?? 0}:${lr?.active_count ?? 0}:${lr?.subagent_events?.length ?? 0}:${msgs.length}:${swarmPosts.length}:${localWorkers.length}:${laneStreamFilter}:${laneStreamAgentFilter}:${laneStreamNewestFirst}:${laneRosterShowAll}:${expandedCollapseIds.size}:${ls?.is_streaming ? `${ls.thinking.length}:${ls.text.length}:${ls.active_tool}` : "0"}:${awsSig}`;
+      newKey = `lstream:${selectedThreadId}:${lr?.total_agents ?? 0}:${lr?.active_count ?? 0}:${lr?.subagent_events?.length ?? 0}:${msgs.length}:${swarmPosts.length}:${localWorkers.length}:${laneStreamFilter}:${laneStreamAgentFilter}:${laneStreamNewestFirst}:${laneStreamCompact}:${laneRosterShowAll}:${expandedCollapseIds.size}:${ls?.is_streaming ? `${ls.thinking.length}:${ls.text.length}:${ls.active_tool}` : "0"}:${awsSig}`;
       html = renderLaneStreamHtml(th, lr, msgs, swarmPosts, localWorkers, ls, aws, laneId);
     } else if (detailViewMode === "swarm_board" && selectedSource === "agy") {
       const agents = new Map<string, number>();
@@ -3939,6 +4101,12 @@ function renderComposerControls(): void {
       ? `↳ Child of ${selectedThreadId.slice(0, 14)}`
       : "Spawn Child Subagent";
 
+  const whyLine = Array.isArray(adaptiveDecision?.why) && adaptiveDecision.why.length > 0
+    ? `${adaptiveDecision.preset || "adaptive"}: ${String(adaptiveDecision.why[adaptiveDecision.why.length - 1] || adaptiveDecision.why[0])}`
+    : adaptiveStatus?.policy?.preset
+    ? `policy: ${String(adaptiveStatus.policy.preset)} (lane ${getActiveLane8()})`
+    : "";
+
   topEl.innerHTML = `
     <div class="composer-mode-toggle">
       ${
@@ -3951,7 +4119,71 @@ function renderComposerControls(): void {
   }>${esc(childTarget)}</button>
       <button type="button" class="view-pill ${composerMode === "new_chat" ? "is-active" : ""}" data-comp-mode="new_chat">New Local Chat</button>
     </div>
+    ${whyLine ? `<span class="why-pill" title="${esc((adaptiveDecision?.why || []).join("\n"))}">🧭 ${esc(whyLine)}</span>` : ""}
     <span style="color:var(--fg-muted)">Enter to send · Shift+Enter newline</span>`;
+
+  const advBtn = document.getElementById("btn-toggle-advanced");
+  if (advBtn) advBtn.textContent = `⚙ Advanced ${advancedDrawerOpen ? "▴" : "▾"}`;
+  const behBtn = document.getElementById("btn-toggle-behavior");
+  if (behBtn) behBtn.textContent = `🧭 Behavior ${behaviorDrawerOpen ? "▴" : "▾"}`;
+
+  const advEl = document.getElementById("composer-advanced-drawer");
+  if (advEl) advEl.style.display = advancedDrawerOpen ? "flex" : "none";
+
+  const behSlot = document.getElementById("composer-behavior-slot");
+  if (behSlot) {
+    if (!behaviorDrawerOpen) {
+      behSlot.style.display = "none";
+      behSlot.innerHTML = "";
+    } else {
+      const pol = adaptiveStatus?.policy || adaptiveDecision || {};
+      const activePreset = String(pol.preset || adaptiveDecision?.preset || "optimal_adaptive");
+      const degraded: any[] = Array.isArray(adaptiveStatus?.degraded_buckets) ? adaptiveStatus.degraded_buckets : [];
+      const presetPills = [
+        ["optimal_adaptive", "Adaptive Optimal"],
+        ["interleaved_midthink", "Interleaved Mid-Think"],
+        ["hyperthink_rigorous", "Hyper-Think"],
+        ["pure_local_cooperative", "Cooperative Dual"],
+        ["fast_scout", "Fast Scout"],
+        ["neon_collaborative", "Neon Collab"],
+      ];
+      const degText =
+        degraded.length > 0
+          ? degraded
+              .slice(0, 4)
+              .map((d: any) =>
+                typeof d === "string"
+                  ? d
+                  : `${d.bucket || d.role || "?"} ${d.model || ""}@${d.effort || ""} (${Math.round((d.timeout_rate || 0) * 100)}% TO)`,
+              )
+              .join(" · ")
+          : "No degraded buckets flagged";
+      behSlot.style.display = "flex";
+      behSlot.innerHTML = `
+        <div class="behavior-drawer">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <strong>🧭 Session Behavior &amp; Priors (lane <span class="mono">${esc(getActiveLane8())}</span> · preset <span class="mono">${esc(activePreset)}</span>)</strong>
+            <div style="display:flex;gap:4px;flex-wrap:wrap">
+              ${presetPills
+                .map(
+                  ([pv, pl]) =>
+                    `<button type="button" class="btn-mini ${activePreset === pv ? "is-on" : ""}" data-behavior-preset="${esc(pv)}">${esc(pl)}</button>`,
+                )
+                .join("")}
+              <button type="button" class="btn-mini" data-behavior-preset="reset">Reset</button>
+            </div>
+          </div>
+          <div style="color:var(--fg-muted)">
+            Priors (${esc(adaptiveStatus?.priors_jobs_mined ?? "live")} jobs): ${esc(degText)}
+          </div>
+          ${
+            Array.isArray(adaptiveDecision?.why) && adaptiveDecision.why.length > 0
+              ? `<div class="mono" style="font-size:10px;color:#cbd5e1">${adaptiveDecision.why.map((w: any) => esc(String(w))).join(" | ")}</div>`
+              : ""
+          }
+        </div>`;
+    }
+  }
 
   const lblModel = document.getElementById("lbl-comp-model");
   if (lblModel) {
@@ -4156,7 +4388,7 @@ function renderFleetSection(): void {
           <span class="kpi-sub">Local CLI &amp; subagents</span>
         </div>
       </div>`
-    : `<div class="panel"><div class="empty-state">Probing local serving engines…</div></div>`;
+    : `<div class="panel"><div class="empty-state">Probing Zeta &amp; Delta engines…</div></div>`;
 
   const enginesHtml = snap
     ? `<div class="engine-grid">${snap.engines.map(renderEngineCard).join("")}</div>`
@@ -4240,7 +4472,7 @@ function renderFleetSection(): void {
     <div class="fleet-scroll">
       ${kpis}
       <div>
-        <div class="section-head"><span class="section-title">Local Serving Engines</span></div>
+        <div class="section-head"><span class="section-title">Dual-GPU &amp; Delta Local Serving Engines</span></div>
         ${enginesHtml}
       </div>
       <div class="panel">
@@ -4377,14 +4609,17 @@ function renderSwarmModal(): void {
   const hasParent = Boolean(selectedThreadId && rightSelection === "thread");
   const modelOpts = ["auto", "qwen4", "flash-next", "cascade", "lfm3"];
   const effortOpts = ["auto", "xhigh", "high", "medium", "low", "off"];
-  const backendOpts = ["pi", "omp", "agy-sdk", "codex", "grok", "claude", "custom-api"];
-  const subBackendOpts = ["auto", "pi", "omp", "agy-sdk", "codex", "grok", "claude", "custom-api"];
+  const backendOpts = ["pi", "omp", "agy-sdk", "codex", "grok", "custom-api"];
+  const subBackendOpts = ["auto", "pi", "omp", "agy-sdk", "codex", "grok", "custom-api"];
   const topoOpts: Array<[TopologyPreset, string]> = [
-    ["multi-card", "Multi-Card Spread (Auto Orch + Subs)"],
-    ["qwen4-first", "Qwen4-First (Q4 High Orch → Q4 High Subs)"],
-    ["cooperative", "Cooperative (FN 2M Orch → Q4 High Subs)"],
-    ["qwen4-orch-fn-subs", "Qwen4 High Orch → FN 2M Subs"],
-    ["hybrid-external", "Hybrid + External (Codex/Claude/Grok + Local Subs)"],
+    ["cooperative", "Cooperative Dual (Recommended: FN 2M Orch + Qwen4 High Subs + Verify)"],
+    ["adaptive-optimal", "Adaptive Optimal (fleet-route Priors + Auto-Escalate)"],
+    ["midthink", "Interleaved Mid-Think (FN <-> Q4 + Python/Bash Oracles)"],
+    ["hyperthink", "Hyper-Think v2 (K-Branch Swarm + Cross-Card Critic)"],
+    ["multi-card", "Multi-Card Spread (Auto-Balance Healthy GPUs)"],
+    ["qwen4-first", "Fast Parallel Qwen4 (Q4 High Orch + Q4 High Subs, 32 Slots)"],
+    ["single-worker", "Single Local Worker (No Subagent Fan-Out)"],
+    ["master-router", "Master Fleet Router (Parallel Lane Audit + Routed Dispatch)"],
     ["custom", "Custom (Pick Orch + Subagents)"],
   ];
 
@@ -4554,7 +4789,10 @@ function renderAll(): void {
           <div class="sb-top">
             <div class="sb-brand-row">
               <div class="sb-brand">⚡ Local LLM Swarm</div>
-              <span class="pill pill-up" style="font-size:9.5px;padding:1px 6px">$0 Quota</span>
+              <div style="display:flex;align-items:center;gap:4px">
+                <span class="pill pill-up" style="font-size:9.5px;padding:1px 6px">$0 Quota</span>
+                <button type="button" class="btn btn-sm" id="btn-collapse-sb" title="Minimize Sidebar">‹</button>
+              </div>
             </div>
             <div class="mode-switch">
               <button type="button" class="mode-btn is-active" id="mode-btn-ws">Workspace</button>
@@ -4564,6 +4802,7 @@ function renderAll(): void {
             <div class="sb-actions">
               <button type="button" class="btn btn-sm btn-primary" id="btn-new-chat">+ New Local Chat</button>
               <button type="button" class="btn btn-sm" id="btn-open-swarm">⚡ Spawn Swarm</button>
+              <button type="button" class="btn btn-sm" id="btn-master-router" title="Launch Master Fleet Router across active lanes">🧭 Master Router</button>
             </div>
             <input type="text" id="sb-search-input" class="sb-search" placeholder="Filter AGY, swarms, workers… (/)" value="${esc(searchQuery)}" />
           </div>
@@ -4601,109 +4840,117 @@ function renderAll(): void {
               </div>
               <div id="custom-api-slot" style="display:none"></div>
               <div class="composer-selectors">
-                <label class="sel-group">Topology
-                  <select id="sel-topology" class="sel-input" title="Dual-GPU / Multi-card routing topology preset">
-                    <option value="multi-card">Multi-Card Spread (Auto Orch + Subs)</option>
-                    <option value="qwen4-first">Qwen4-First (Q4 High Orch → Q4 High Subs)</option>
-                    <option value="cooperative">Cooperative (FN 2M Orch → Q4 High Subs)</option>
-                    <option value="qwen4-orch-fn-subs">Qwen4 High Orch → FN 2M Subs</option>
-                    <option value="hybrid-external">Hybrid + External (Codex/Claude/Grok + Local Subs)</option>
-                    <option value="custom">Custom (Pick Orch + Subagents)</option>
+                <label class="sel-group">Routing Strategy
+                  <select id="sel-topology" class="sel-input" title="High-level multi-GPU routing & orchestration strategy">
+                    <option value="cooperative">Cooperative Dual (Recommended: FN 2M Orch + Qwen4 High Subs + Verify)</option>
+                    <option value="adaptive-optimal">Adaptive Optimal (fleet-route Priors + Auto-Escalate)</option>
+                    <option value="midthink">Interleaved Mid-Think (FN &lt;-&gt; Q4 + Python/Bash Oracles)</option>
+                    <option value="hyperthink">Hyper-Think v2 (K-Branch Swarm + Cross-Card Critic)</option>
+                    <option value="multi-card">Multi-Card Spread (Auto-Balance Healthy GPUs)</option>
+                    <option value="qwen4-first">Fast Parallel Qwen4 (Q4 High Orch + Q4 High Subs, 32 Slots)</option>
+                    <option value="single-worker">Single Local Worker (No Subagent Fan-Out)</option>
+                    <option value="master-router">Master Fleet Router (Parallel Lane Audit + Dispatch)</option>
+                    <option value="custom">Custom (Configure Low-Level Knobs)</option>
                   </select>
                 </label>
-                <label class="sel-group">Mode
-                  <select id="sel-exec-mode" class="sel-input" title="Execution mode">
-                    <option value="auto">auto (by role)</option>
-                    <option value="orchestrate">orchestrate (Orch + Subs)</option>
-                    <option value="midthink">midthink (Mid-Think Fork)</option>
-                    <option value="single">single (1 agent)</option>
-                  </select>
-                </label>
-                <label class="sel-group"><span id="lbl-comp-model">Orch Model</span>
-                  <select id="sel-model" class="sel-input">
-                    <option value="auto">auto (Qwen4→FN)</option>
-                    <option value="qwen4">qwen4 (:8014)</option>
-                    <option value="flash-next">flash-next (:8012)</option>
-                    <option value="cascade">cascade</option>
-                    <option value="lfm3">lfm3 (:8113)</option>
-                  </select>
-                </label>
-                <label class="sel-group">Effort
-                  <select id="sel-effort" class="sel-input">
-                    <option value="auto">auto</option>
-                    <option value="xhigh">xhigh</option>
-                    <option value="high">high</option>
-                    <option value="medium">medium</option>
-                    <option value="low">low</option>
-                    <option value="off">off</option>
-                  </select>
-                </label>
-                <label class="sel-group">Backend
-                  <select id="sel-backend" class="sel-input">
-                    <option value="pi">pi</option>
-                    <option value="omp">omp</option>
-                    <option value="agy-sdk">agy-sdk</option>
-                    <option value="codex">codex</option>
-                    <option value="grok">grok</option>
-                    <option value="claude">claude</option>
-                    <option value="custom-api">custom-api</option>
-                  </select>
-                </label>
-                <label class="sel-group">Role
-                  <select id="sel-role" class="sel-input">
-                    <option value="coordinator">coordinator</option>
-                    <option value="orchestrator">orchestrator</option>
-                    <option value="general">general</option>
-                    <option value="implementer">implementer</option>
-                    <option value="explorer">explorer</option>
-                    <option value="verifier">verifier</option>
-                    <option value="auditor">auditor</option>
-                    <option value="researcher">researcher</option>
-                  </select>
-                </label>
-                <label class="sel-group">CWD
-                  <input id="sel-cwd" type="text" class="sel-cwd" value="${esc(compCwd)}" />
-                </label>
+                <button type="button" class="btn btn-sm" id="btn-toggle-advanced" title="Toggle low-level model/effort/backend controls">⚙ Advanced ▾</button>
+                <button type="button" class="btn btn-sm" id="btn-toggle-behavior" title="Inspect adaptive_priors.json &amp; per-session fleet-route preset">🧭 Behavior ▾</button>
               </div>
-              <div class="subagent-selectors" id="subagent-selectors-row">
-                <span class="sub-row-badge">↳ Subagents</span>
-                <label class="sel-group">Model
-                  <select id="sel-sub-model" class="sel-input" title="Model inherited by spawned child subagents">
-                    <option value="auto">auto (Balanced)</option>
-                    <option value="qwen4">qwen4 (:8014)</option>
-                    <option value="flash-next">flash-next (:8012)</option>
-                    <option value="cascade">cascade</option>
-                    <option value="lfm3">lfm3 (:8113)</option>
-                  </select>
-                </label>
-                <label class="sel-group">Effort
-                  <select id="sel-sub-effort" class="sel-input" title="Effort inherited by spawned child subagents">
-                    <option value="auto">auto</option>
-                    <option value="xhigh">xhigh</option>
-                    <option value="high">high</option>
-                    <option value="medium">medium</option>
-                    <option value="low">low</option>
-                    <option value="off">off</option>
-                  </select>
-                </label>
-                <label class="sel-group">Backend
-                  <select id="sel-sub-backend" class="sel-input" title="Backend inherited by spawned child subagents">
-                    <option value="auto">auto (inherit)</option>
-                    <option value="pi">pi</option>
-                    <option value="omp">omp</option>
-                    <option value="agy-sdk">agy-sdk</option>
-                    <option value="codex">codex</option>
-                    <option value="grok">grok</option>
-                    <option value="claude">claude</option>
-                    <option value="custom-api">custom-api</option>
-                  </select>
-                </label>
-                <label class="sel-group">Max Subs
-                  <input id="sel-sub-max" type="number" min="1" max="32" class="sel-input" style="width:52px" value="${esc(compMaxChildren)}" />
-                </label>
-                <label class="sel-group" style="cursor:pointer">
-                  <input id="chk-comp-verify" type="checkbox" ${compVerify ? "checked" : ""} /> Cross-Card Verify
-                </label>
+              <div id="composer-behavior-slot" style="display:none"></div>
+              <div class="composer-advanced-drawer" id="composer-advanced-drawer" style="display:none">
+                <div class="composer-selectors">
+                  <label class="sel-group">Mode
+                    <select id="sel-exec-mode" class="sel-input" title="Execution mode">
+                      <option value="auto">auto (by role)</option>
+                      <option value="orchestrate">orchestrate (Orch + Subs)</option>
+                      <option value="midthink">midthink (Mid-Think Fork)</option>
+                      <option value="single">single (1 agent)</option>
+                    </select>
+                  </label>
+                  <label class="sel-group"><span id="lbl-comp-model">Orch Model</span>
+                    <select id="sel-model" class="sel-input">
+                      <option value="auto">auto (Qwen4-first, FN overflow)</option>
+                      <option value="qwen4">qwen4 (:8014)</option>
+                      <option value="flash-next">flash-next (:8012)</option>
+                      <option value="cascade">cascade</option>
+                      <option value="lfm3">lfm3 (:8113)</option>
+                    </select>
+                  </label>
+                  <label class="sel-group">Effort
+                    <select id="sel-effort" class="sel-input">
+                      <option value="auto">auto</option>
+                      <option value="xhigh">xhigh</option>
+                      <option value="high">high</option>
+                      <option value="medium">medium</option>
+                      <option value="low">low</option>
+                      <option value="off">off</option>
+                    </select>
+                  </label>
+                  <label class="sel-group">Backend
+                    <select id="sel-backend" class="sel-input">
+                      <option value="pi">pi</option>
+                      <option value="omp">omp</option>
+                      <option value="agy-sdk">agy-sdk</option>
+                      <option value="codex">codex</option>
+                      <option value="grok">grok</option>
+                      <option value="custom-api">custom-api</option>
+                    </select>
+                  </label>
+                  <label class="sel-group">Role
+                    <select id="sel-role" class="sel-input">
+                      <option value="coordinator">coordinator</option>
+                      <option value="orchestrator">orchestrator</option>
+                      <option value="general">general</option>
+                      <option value="implementer">implementer</option>
+                      <option value="explorer">explorer</option>
+                      <option value="verifier">verifier</option>
+                      <option value="auditor">auditor</option>
+                      <option value="researcher">researcher</option>
+                    </select>
+                  </label>
+                  <label class="sel-group">CWD
+                    <input id="sel-cwd" type="text" class="sel-cwd" value="${esc(compCwd)}" />
+                  </label>
+                </div>
+                <div class="subagent-selectors" id="subagent-selectors-row">
+                  <span class="sub-row-badge">↳ Subagents</span>
+                  <label class="sel-group">Model
+                    <select id="sel-sub-model" class="sel-input" title="Model inherited by spawned child subagents">
+                      <option value="auto">auto (Balanced)</option>
+                      <option value="qwen4">qwen4 (:8014)</option>
+                      <option value="flash-next">flash-next (:8012)</option>
+                      <option value="cascade">cascade</option>
+                      <option value="lfm3">lfm3 (:8113)</option>
+                    </select>
+                  </label>
+                  <label class="sel-group">Effort
+                    <select id="sel-sub-effort" class="sel-input" title="Effort inherited by spawned child subagents">
+                      <option value="auto">auto</option>
+                      <option value="xhigh">xhigh</option>
+                      <option value="high">high</option>
+                      <option value="medium">medium</option>
+                      <option value="low">low</option>
+                      <option value="off">off</option>
+                    </select>
+                  </label>
+                  <label class="sel-group">Backend
+                    <select id="sel-sub-backend" class="sel-input" title="Backend inherited by spawned child subagents">
+                      <option value="auto">auto (inherit)</option>
+                      <option value="pi">pi</option>
+                      <option value="omp">omp</option>
+                      <option value="agy-sdk">agy-sdk</option>
+                      <option value="codex">codex</option>
+                      <option value="grok">grok</option>
+                      <option value="custom-api">custom-api</option>
+                    </select>
+                  </label>
+                  <label class="sel-group">Max Subs
+                    <input id="sel-sub-max" type="number" min="1" max="32" class="sel-input" style="width:52px" value="${esc(compMaxChildren)}" />
+                  </label>
+                  <label class="sel-group" style="cursor:pointer">
+                    <input id="chk-comp-verify" type="checkbox" ${compVerify ? "checked" : ""} /> Cross-Card Verify
+                  </label>
+                </div>
               </div>
             </div>
           </div>
@@ -4895,6 +5142,22 @@ function bindGlobalEvents(): void {
       return;
     }
 
+    const laneCompactBtn = target.closest("[data-lane-compact]") as HTMLElement | null;
+    if (laneCompactBtn) {
+      laneStreamCompact = !laneStreamCompact;
+      renderRightStream(false);
+      return;
+    }
+
+    const behPresetBtn = target.closest("[data-behavior-preset]") as HTMLElement | null;
+    if (behPresetBtn) {
+      const pv = behPresetBtn.getAttribute("data-behavior-preset") || "";
+      if (pv) {
+        void applyAdaptivePreset(pv);
+      }
+      return;
+    }
+
     const laneMoreBtn = target.closest("[data-lane-roster-more]") as HTMLElement | null;
     if (laneMoreBtn) {
       laneRosterShowAll = laneMoreBtn.getAttribute("data-lane-roster-more") === "1";
@@ -5024,6 +5287,24 @@ function bindGlobalEvents(): void {
       case "btn-toggle-sb":
         sidebarCollapsed = !sidebarCollapsed;
         renderAll();
+        break;
+      case "btn-collapse-sb":
+        sidebarCollapsed = true;
+        renderAll();
+        break;
+      case "btn-master-router":
+        startMasterFleetRouter();
+        break;
+      case "btn-toggle-advanced":
+        advancedDrawerOpen = !advancedDrawerOpen;
+        renderComposerControls();
+        break;
+      case "btn-toggle-behavior":
+        behaviorDrawerOpen = !behaviorDrawerOpen;
+        renderComposerControls();
+        if (behaviorDrawerOpen) {
+          void refreshAdaptiveRouting();
+        }
         break;
       case "btn-new-chat":
         startNewLocalChat();
@@ -5272,9 +5553,26 @@ app.onhostcontextchanged = (ctx) => {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   if (ctx?.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
+  const hc: any = ctx || {};
+  const cid = String(hc.conversationId || hc.parent_conv_id || hc.threadId || "").trim();
+  if (cid) hostConvId = cid;
 };
 
 async function boot(): Promise<void> {
+  if (typeof window !== "undefined") {
+    let lastW = window.innerWidth;
+    window.addEventListener("resize", () => {
+      const w = window.innerWidth;
+      if (lastW >= 860 && w < 860 && !sidebarCollapsed) {
+        sidebarCollapsed = true;
+        renderAll();
+      }
+      lastW = w;
+    });
+    const sp = new URLSearchParams(window.location.search);
+    const qLane = sp.get("lane") || sp.get("conv") || sp.get("conversationId") || "";
+    if (qLane) hostConvId = qLane.trim();
+  }
   renderAll();
   try {
     await app.connect();
@@ -5282,6 +5580,9 @@ async function boot(): Promise<void> {
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     if (ctx?.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
+    const hc: any = ctx || {};
+    const cid = String(hc.conversationId || hc.parent_conv_id || hc.threadId || "").trim();
+    if (cid) hostConvId = cid;
 
     const caps = app.getHostCapabilities();
     canSendMessage = Boolean((caps as any)?.message);
@@ -5292,12 +5593,25 @@ async function boot(): Promise<void> {
 
     if (caps?.serverTools) {
       await loadThreads(true);
-      await loadAllLanesRollup(true);
-      await loadConsolidatedOutputs(true);
-      await refreshModels(true);
-      if (isLinkedToChat()) {
-        await refreshSubagentJobs(false);
+      if (hostConvId) {
+        const matchedLane = agyLanes.find((a) => a.id === hostConvId || a.id.startsWith(hostConvId));
+        const matchedThread = matchedLane
+          ? null
+          : threadsList.find((t) => t.id === hostConvId || t.id.startsWith(hostConvId));
+        if (matchedLane) {
+          selectThread("agy", matchedLane.id, "lane_stream");
+        } else if (matchedThread) {
+          selectThread(matchedThread.source || "agy", matchedThread.id, "lane_stream");
+        }
       }
+      renderWorkspaceParts();
+      await Promise.allSettled([
+        loadAllLanesRollup(true),
+        loadConsolidatedOutputs(true),
+        refreshModels(true),
+        refreshAdaptiveRouting(),
+        isLinkedToChat() ? refreshSubagentJobs(false) : Promise.resolve(),
+      ]);
       renderWorkspaceParts();
       if (rightSelection !== "lanes_rollup") {
         scrollStreamToBottom(false);

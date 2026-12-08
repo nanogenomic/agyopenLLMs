@@ -39,6 +39,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -1627,6 +1628,70 @@ def _execute_single_backend_turn(
     }
 
 
+_VERIFIER_MUTATION_EXEMPT_RE = re.compile(r"(?:^|/)\.hermes/(?:fleet|cron)/")
+_IMPLEMENTER_EDIT_TASK_RE = re.compile(
+    r"\b(?:edit|patch|fix|implement|write|create|update|modify|refactor|add|remove|replace|migrate|wire|build)\b",
+    re.I,
+)
+
+
+def _is_git_repo(work_dir: Path) -> bool:
+    """Fast walk up parents to detect whether work_dir is inside a git repository."""
+    try:
+        for parent in (work_dir, *work_dir.parents):
+            if (parent / ".git").exists():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _find_verifier_mutated_files(
+    git_before: Optional[Dict[str, str]],
+    git_after: Optional[Dict[str, str]],
+) -> List[str]:
+    """Return workspace paths mutated during a read-only verifier run, excluding .hermes runtime logs."""
+    if git_before is None:
+        return []
+    mutated: List[str] = []
+    for p_k, st_after in (git_after or {}).items():
+        if _VERIFIER_MUTATION_EXEMPT_RE.search(str(p_k)):
+            continue
+        if git_before.get(p_k) != st_after:
+            mutated.append(p_k)
+    return mutated
+
+
+def _check_implementer_zero_edit(
+    *,
+    role: str,
+    read_only: bool,
+    status: str,
+    git_before: Optional[Dict[str, str]],
+    file_sha16s: Optional[Dict[str, Any]],
+    answer: Optional[str],
+    is_git_repo: bool = True,
+    task: str = "",
+) -> tuple[str, Optional[str], Optional[str]]:
+    """Convert an empty-edit implementer `done` claim into `done_no_edit` unless `NO_CHANGES_NEEDED` is cited."""
+    if (
+        not read_only
+        and role == "implementer"
+        and status == "done"
+        and is_git_repo
+        and git_before is not None
+        and not file_sha16s
+        and "NO_CHANGES_NEEDED" not in (answer or "").upper()
+        and (not (task or "").strip() or bool(_IMPLEMENTER_EDIT_TASK_RE.search(task)))
+    ):
+        return (
+            "done_no_edit",
+            "implementer_zero_edit_claim",
+            "implementer claimed done with 0 file edits (no file_sha16s and no NO_CHANGES_NEEDED marker)",
+        )
+    return status, None, None
+
+
 def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     """Executed inside `--run-job <job_id>` with Hermes-grade autonomous continuation + done_check."""
     job_id = str(spec["job_id"])
@@ -2070,10 +2135,7 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     # Enforce read-only workspace integrity for bash-enabled verifiers/auditors
     verifier_mutated_files: List[str] = []
     if read_only and allow_verify_bash and git_before is not None:
-        git_after = _git_status_snapshot(work_dir)
-        for p_k, st_after in (git_after or {}).items():
-            if git_before.get(p_k) != st_after:
-                verifier_mutated_files.append(p_k)
+        verifier_mutated_files = _find_verifier_mutated_files(git_before, _git_status_snapshot(work_dir))
         if verifier_mutated_files:
             warnings.append(f"verifier_mutated_workspace:{verifier_mutated_files[:5]}")
             if status == "done":
@@ -2083,6 +2145,22 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     verifier_unexecuted_pass = detect_verifier_theater(role, answer, tool_calls, done_check_passed=done_check_passed)
     if verifier_unexecuted_pass:
         warnings.append("verifier_unexecuted_pass_claim")
+
+    # Enforce real diff or explicit NO_CHANGES_NEEDED on implementer edits
+    next_status, zero_edit_warn, zero_edit_err = _check_implementer_zero_edit(
+        role=role,
+        read_only=read_only,
+        status=status,
+        git_before=git_before,
+        file_sha16s=file_sha16s,
+        answer=answer,
+        is_git_repo=_is_git_repo(work_dir),
+        task=str(spec.get("raw_task") or prompt),
+    )
+    if zero_edit_warn:
+        warnings.append(zero_edit_warn)
+        status = next_status
+        err_msg = zero_edit_err
 
     result_meta: Dict[str, Any] = {
         "job_id": job_id,
@@ -4995,6 +5073,133 @@ async def local_swarm_gestalt_update(scope: str, content: str, lane_id: str = ""
         if ok
         else f"Gestalt update failed: {res.get('error', 'unknown error')}"
     )
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=txt)],
+        structured_content=res,
+        is_error=not ok,
+    )
+
+
+def _run_adaptive_routing_action(
+    action: str = "status",
+    lane: str = "",
+    parent_mode: str = "neon",
+    task: str = "",
+    preset: str = "",
+) -> Dict[str, Any]:
+    """Query or mutate fleet-route adaptive routing priors & session policy (fail-open)."""
+    route_bin = os.environ.get("OPENSWARM_FLEET_ROUTE_BIN", "fleet-route")
+    priors_path = Path(
+        os.environ.get(
+            "OPENSWARM_PRIORS_PATH",
+            str(Path.home() / ".local" / "state" / "openswarm" / "adaptive_priors.json"),
+        )
+    )
+    lane8 = (str(lane or "").strip() or "default")[:8]
+    act = str(action or "status").strip().lower()
+    available_presets = [
+        "optimal_adaptive",
+        "neon_collaborative",
+        "pure_local_cooperative",
+        "interleaved_midthink",
+        "hyperthink_rigorous",
+        "fast_scout",
+    ]
+    out: Dict[str, Any] = {
+        "ok": True,
+        "action": act,
+        "lane": lane8,
+        "available_presets": available_presets,
+    }
+    resolved_bin = route_bin if ("/" in route_bin and Path(route_bin).is_file()) else shutil.which(route_bin)
+
+    if act == "status":
+        if priors_path.is_file():
+            try:
+                pdata = json.loads(priors_path.read_text(encoding="utf-8", errors="replace"))
+                out["priors_updated_utc"] = pdata.get("updated_utc") or pdata.get("generated_utc")
+                out["priors_jobs_mined"] = (
+                    pdata.get("total_jobs_scanned") or pdata.get("total_jobs") or pdata.get("jobs_mined")
+                )
+                out["degraded_buckets"] = pdata.get("degraded_buckets") or []
+                out["priors_summary"] = pdata.get("buckets") or pdata.get("summary") or {}
+            except Exception as exc:
+                out["priors_error"] = str(exc)
+        if resolved_bin:
+            try:
+                p = subprocess.run(
+                    [resolved_bin, "policy", "show", "--lane", lane8],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=False,
+                )
+                if p.returncode == 0 and p.stdout.strip():
+                    out["policy"] = json.loads(p.stdout.strip())
+            except Exception as exc:
+                out["policy_error"] = str(exc)
+        return out
+
+    if not resolved_bin:
+        return {"ok": False, "error": f"fleet-route binary not found ({route_bin})", "action": act, "lane": lane8}
+
+    if act == "decide":
+        cmd = [
+            resolved_bin,
+            "decide",
+            "--lane",
+            lane8,
+            "--parent-mode",
+            "local" if str(parent_mode).strip().lower() == "local" else "neon",
+            "--task",
+            (str(task or "").strip() or "Execute task autonomously with verification")[:1000],
+            "--json",
+        ]
+    elif act == "preset":
+        p_val = str(preset or "optimal_adaptive").strip()
+        if p_val not in available_presets:
+            return {"ok": False, "error": f"Unknown preset: {p_val}", "available_presets": available_presets}
+        cmd = [resolved_bin, "policy", "preset", "--lane", lane8, "--preset", p_val, "--sync-gestalt"]
+    elif act == "reset":
+        cmd = [resolved_bin, "policy", "reset", "--lane", lane8]
+    else:
+        return {"ok": False, "error": f"Unsupported action: {act}"}
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=12, check=False)
+        raw = (proc.stdout or "").strip()
+        if proc.returncode != 0:
+            return {"ok": False, "error": (proc.stderr or raw or f"rc={proc.returncode}")[:500], "action": act}
+        parsed = json.loads(raw) if raw else {}
+        if isinstance(parsed, dict):
+            parsed.setdefault("ok", True)
+            parsed["action"] = act
+            parsed["available_presets"] = available_presets
+            return parsed
+        return {"ok": True, "action": act, "output": raw[:1000]}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "action": act}
+
+
+@mcp.tool(
+    name="local_swarm_adaptive_routing",
+    title="Adaptive Routing Priors, Decide WHY & Session Behavior Controls (App)",
+    description=(
+        "App-only tool wrapping fleet-route to read adaptive_priors.json, compute live route + WHY trace, "
+        "or switch/reset per-session behavior presets."
+    ),
+    meta=APP_ONLY_META,
+)
+async def local_swarm_adaptive_routing(
+    action: str = "status",
+    lane: str = "",
+    parent_mode: str = "neon",
+    task: str = "",
+    preset: str = "",
+) -> types.CallToolResult:
+    res = await asyncio.to_thread(_run_adaptive_routing_action, action, lane, parent_mode, task, preset)
+    ok = bool(res.get("ok"))
+    txt = json.dumps(res, ensure_ascii=True)[:2400]
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=txt)],
         structured_content=res,

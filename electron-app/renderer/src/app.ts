@@ -2242,7 +2242,7 @@ function renderModals(): void {
             <label><input type="radio" name="conn-mode" value="mcp" ${connDraftMode === "mcp" ? "checked" : ""} ${!appConfig.mcpBinAvailable ? "disabled" : ""} /> <strong>Local MCP Stdio</strong> (Default on Local-Host — full read + write + 100ms token streaming)</label>
             <label><input type="radio" name="conn-mode" value="remote" ${connDraftMode === "remote" ? "checked" : ""} /> <strong>Remote HTTP / SSH Tunnel</strong> (macOS/Linux desktop parallel to AGY App)</label>
           </div>
-          <label class="field-col">Remote URL (e.g. via <code>ssh -L 8791:127.0.0.1:8791 alpha</code>)
+          <label class="field-col">Remote URL (e.g. via <code>ssh -L 8791:127.0.0.1:8791 &lt;gpu-host&gt;</code>)
             <input id="conn-url-input" type="text" class="sel-input mono" value="${esc(connDraftUrl)}" />
           </label>
           <div style="font-size:11px;color:var(--text-3)">${esc(connTestStatus || `Active: ${appConfig.mode} (${appConfig.mode === "mcp" ? "local-llm-swarm-mcp stdio" : appConfig.remoteUrl})`)}</div>
