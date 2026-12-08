@@ -706,3 +706,36 @@ def test_verifier_png_mention_does_not_override_cross_card_exclusion() -> None:
     assert chosen_v is not None
     assert trace_v["requirements"]["needs_vision"] is True
     assert chosen_v["card_id"] == "gpu2-flash"
+
+
+def test_ephemeral_goal_gestalt_anchor_and_trivial_done_check() -> None:
+    assert oe.is_trivial_done_check("") is True
+    assert oe.is_trivial_done_check("true") is True
+    assert oe.is_trivial_done_check("echo ok; exit 0") is True
+    assert oe.is_trivial_done_check("pytest -q tests/") is False
+
+    anchor = oe.build_ephemeral_goal_gestalt_anchor(
+        objective="Deliver verified dual-card pipeline",
+        done_check="pytest -q tests/",
+        role="orchestrator",
+        wave_idx=3,
+        last_status="2/2 workers passed",
+    )
+    assert '<live_anchor role="orchestrator" wave="3">' in anchor
+    assert "NEVER declare DONE on partial work" in anchor
+    assert "pytest -q tests/" in anchor
+
+    followup = oe.build_pending_children_followup_prompt(
+        "sub-root",
+        [{"job_id": "sub-c1", "role": "implementer", "card_id": "gpu1-qwen4", "status": "done", "done_check_passed": True, "answer": "ok"}],
+        objective="Deliver verified dual-card pipeline",
+        done_check="pytest -q tests/",
+        wave_idx=2,
+    )
+    assert "<live_anchor" in followup
+    assert "Mandatory Done-Check: pytest -q tests/" in followup
+
+
+def test_interleaved_mode_alias_and_verify_async_flag() -> None:
+    assert oe.resolve_execution_mode("implementer", "interleaved") == ("midthink", 0, 2)
+    assert oe.resolve_execution_mode("orchestrator", "hyperthink") == ("hyperthink", 0, 2)

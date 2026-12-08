@@ -66,6 +66,7 @@ from orchestrator_engine import (
     DEFAULT_MAX_CHILDREN,
     DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_WAVES,
+    build_ephemeral_goal_gestalt_anchor,
     build_job_tree,
     build_orchestrator_protocol_block,
     build_pending_children_followup_prompt,
@@ -75,6 +76,7 @@ from orchestrator_engine import (
     detect_raw_tool_call_leak,
     detect_verifier_theater,
     format_job_tree_markdown,
+    is_trivial_done_check,
     resolve_execution_mode,
 )
 from gestalt import (
@@ -1640,7 +1642,7 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
     timeout_s = int(spec["timeout_s"])
     prompt = str(spec["prompt"])
     done_check = str(spec.get("done_check") or "").strip()
-    default_mc = max(int(spec.get("max_continuations", 2) or 0), max_waves if mode == "orchestrate" else 0)
+    default_mc = max(int(spec.get("max_continuations", 2) or 0), max_waves if mode == "orchestrate" else (4 if done_check else 0))
     max_cont = max(0, min(default_mc, 8 if mode == "orchestrate" else 4))
     cancel_marker = SPECS_DIR / f"{job_id}.cancelled"
     t0 = time.perf_counter()
@@ -1906,7 +1908,13 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
                 for ck in unreported_kids:
                     reported_child_ids.add(str(ck.get("job_id")))
                 continuations += 1
-                cur_prompt = build_pending_children_followup_prompt(job_id, unreported_kids)
+                cur_prompt = build_pending_children_followup_prompt(
+                    job_id,
+                    unreported_kids,
+                    objective=str(spec.get("raw_task") or ""),
+                    done_check=done_check,
+                    wave_idx=continuations + 1,
+                )
                 with log_path.open("a", encoding="utf-8") as lf:
                     lf.write(
                         f"\n[orchestrate-wave-continue] feeding {len(unreported_kids)} completed child receipt(s) "
@@ -1933,6 +1941,14 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
             continue
 
         if done_check and st in ("done", "done_empty", "turn_cap"):
+            if is_trivial_done_check(done_check):
+                done_check_passed = False
+                done_check_rc = 2
+                warnings.append("trivial_done_check_rejected")
+                last_turn["status"] = "error"
+                last_turn["exit_code"] = 2
+                last_turn["error"] = f"done_check `{done_check}` is trivial (proves nothing); provide a real test/artifact verification check"
+                break
             try:
                 chk = subprocess.run(
                     ["bash", "-lc", done_check],
@@ -1956,10 +1972,18 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
                 if attempt < max_cont and remaining_after > 25:
                     continuations += 1
                     fail_tail = redact_secrets(((chk.stderr or "") + "\n" + (chk.stdout or ""))[-1500:])
+                    anchor = build_ephemeral_goal_gestalt_anchor(
+                        objective=str(spec.get("raw_task") or ""),
+                        done_check=done_check,
+                        role=role,
+                        wave_idx=continuations + 1,
+                        last_status=f"done_check failed rc={done_check_rc}",
+                    )
                     cur_prompt = (
                         f"Your required done_check `{done_check}` failed with rc={done_check_rc}.\n"
                         f"Output:\n{fail_tail}\n\n"
-                        "Fix the remaining issue now without asking for input, re-verify, and end with SUBAGENT_RECEIPT."
+                        "Fix the remaining issue now without asking for input, re-verify, and end with SUBAGENT_RECEIPT.\n\n"
+                        f"{anchor}"
                     )
                     continue
                 last_turn["status"] = "error"
@@ -2003,9 +2027,17 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
         )
         if needs_auto_cont and attempt < max_cont and remaining_after > 25:
             continuations += 1
+            anchor = build_ephemeral_goal_gestalt_anchor(
+                objective=str(spec.get("raw_task") or ""),
+                done_check=done_check,
+                role=role,
+                wave_idx=continuations + 1,
+                last_status=f"auto-continue from {st}",
+            )
             cur_prompt = (
                 "Do not pause, hedge, or wait for user input. Complete the full task autonomously now, "
-                "run any needed checks, and end with: SUBAGENT_RECEIPT: status=DONE|BLOCKED evidence=<...> next=<none|action>"
+                "run any needed checks, and end with: SUBAGENT_RECEIPT: status=DONE|BLOCKED evidence=<...> next=<none|action>\n\n"
+                f"{anchor}"
             )
             continue
         break
@@ -2087,6 +2119,7 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
         worker_card_id = str((active_spec.get("routing") or {}).get("card_id") or (active_spec.get("routing") or {}).get("resolved_alias") or "")
         worker_alias = str((active_spec.get("routing") or {}).get("resolved_alias") or "")
         v_excl = [x for x in (worker_card_id, worker_alias) if x]
+        v_async = bool(spec.get("verify_async"))
         v_job = _spawn_job_record_and_spec(
             task=(
                 f"Independently verify the result of job `{job_id}` (role={role}, mode={mode}, backend={backend}, card={worker_card_id or worker_alias}).\n"
@@ -2112,19 +2145,27 @@ def _execute_job_spec_sync(spec: Dict[str, Any]) -> Dict[str, Any]:
             parent_lane=spec.get("agy_lane"),
             topology=str(active_spec.get("topology") or "qwen4_primary"),
             exclude_card_ids=v_excl or None,
-            launch_detached=False,
+            launch_detached=v_async,
         )
-        v_res = _execute_job_spec_sync(v_job["spec"])
         result_meta["verifier_job_id"] = v_job["job"]["job_id"]
-        result_meta["verification"] = {
-            "verifier_job_id": v_job["job"]["job_id"],
-            "status": v_res["status"],
-            "exit_code": v_res["exit_code"],
-            "elapsed_s": v_res["elapsed_s"],
-            "output_sha16": v_res.get("output_sha16"),
-            "answer": (v_res.get("answer") or "")[:4000],
-            "error": v_res.get("error"),
-        }
+        if v_async:
+            result_meta["verification"] = {
+                "verifier_job_id": v_job["job"]["job_id"],
+                "status": "running_async",
+                "card_id": v_job["job"].get("card_id"),
+                "model": v_job["job"].get("model"),
+            }
+        else:
+            v_res = _execute_job_spec_sync(v_job["spec"])
+            result_meta["verification"] = {
+                "verifier_job_id": v_job["job"]["job_id"],
+                "status": v_res["status"],
+                "exit_code": v_res["exit_code"],
+                "elapsed_s": v_res["elapsed_s"],
+                "output_sha16": v_res.get("output_sha16"),
+                "answer": (v_res.get("answer") or "")[:4000],
+                "error": v_res.get("error"),
+            }
 
     meta_path.write_text(json.dumps(result_meta, indent=2) + "\n", encoding="utf-8")
 
@@ -2173,6 +2214,7 @@ def _spawn_job_record_and_spec(
     parent_lane: Optional[str] = None,
     done_check: str = "",
     max_continuations: int = 2,
+    verify_async: bool = False,
     prior_turns: Optional[List[Dict[str, str]]] = None,
     omp_resume_file: Optional[str] = None,
     omp_session_dir_override: Optional[str] = None,
@@ -2425,8 +2467,9 @@ def _spawn_job_record_and_spec(
         "custom_api": custom_api,
         "read_only": eff_ro,
         "verify": bool(verify),
+        "verify_async": bool(verify_async),
         "done_check": (done_check or "").strip(),
-        "max_continuations": max(0, min(int(max_continuations), 8 if eff_mode == "orchestrate" else 4)),
+        "max_continuations": max(0, min(max(int(max_continuations), 4 if (done_check or "").strip() else 0), 8 if eff_mode == "orchestrate" else 4)),
         "max_turns": eff_max_turns,
         "cwd": cwd,
         "files": files or [],
@@ -2917,6 +2960,7 @@ async def local_subagent_spawn(
     files: Optional[List[str]] = None,
     read_only: Optional[bool] = None,
     verify: bool = False,
+    verify_async: bool = False,
     session_id: Optional[str] = None,
     timeout_s: Optional[int] = None,
     parent_job_id: Optional[str] = None,
@@ -2976,6 +3020,7 @@ async def local_subagent_spawn(
             files=files,
             read_only=read_only,
             verify=bool(verify),
+            verify_async=bool(verify_async),
             session_id=session_id,
             timeout_s=t_clamped,
             max_turns=max_turns,
@@ -3166,6 +3211,7 @@ async def local_subagent_fanout(
     default_effort: str = "auto",
     default_backend: str = "auto",
     verify: bool = False,
+    verify_async: bool = False,
     wait: bool = False,
     timeout_s: Optional[int] = None,
     parent_job_id: Optional[str] = None,
@@ -3257,6 +3303,7 @@ async def local_subagent_fanout(
                 files=item.get("files"),
                 read_only=item.get("read_only"),
                 verify=bool(item.get("verify", verify)),
+                verify_async=bool(item.get("verify_async", verify_async)),
                 session_id=item.get("session_id"),
                 timeout_s=t_clamped,
                 max_turns=(int(item["max_turns"]) if item.get("max_turns") is not None else None),
@@ -3268,7 +3315,7 @@ async def local_subagent_fanout(
                 initial_status="queued",
                 launch_detached=False,
                 probe_snapshot=shared_snap,
-                topology=str(item.get("topology") or topology or ""),
+                topology=str(item.get("topology") or topology or "multi_card_spread"),
                 include_gestalt=bool(item.get("include_gestalt", include_gestalt)),
                 custom_api=safe_ca,
                 mode=str(item.get("mode") or "single"),

@@ -392,6 +392,7 @@ async def _dispatch(args: argparse.Namespace) -> int:
             files=files or None,
             read_only=args.read_only,
             verify=args.verify,
+            verify_async=args.verify_async,
             session_id=args.session_id,
             timeout_s=args.timeout,
             parent_job_id=parent_job_id,
@@ -595,12 +596,12 @@ def build_parser() -> argparse.ArgumentParser:
     topo_choices = ["", "qwen4_primary", "cooperative_dual", "multi_card_spread", "hybrid_external"]
     topo_help = "Topology: qwen4_primary | cooperative_dual | multi_card_spread (proportional N-card spread) | hybrid_external"
     role_help = "Role preset: explorer, verifier, auditor, implementer, researcher, coordinator, orchestrator, general, reviewer"
-    mode_choices = ["auto", "single", "orchestrate", "midthink", "hyperthink"]
+    mode_choices = ["auto", "single", "orchestrate", "midthink", "hyperthink", "interleaved"]
 
     ps = sub.add_parser("spawn", help="Spawn a non-blocking async local subagent (<200ms)")
     ps.add_argument("--task", required=True)
     ps.add_argument("--role", default="implementer", help=role_help)
-    ps.add_argument("--mode", default="auto", choices=mode_choices, help="Execution mode: single (leaf worker) or orchestrate (spawns focused children & keeps going)")
+    ps.add_argument("--mode", default="auto", choices=mode_choices, help="Execution mode: single | orchestrate | interleaved (midthink) | midthink | hyperthink")
     ps.add_argument("--model", default="auto")
     ps.add_argument("--effort", default="auto")
     ps.add_argument("--backend", default="auto")
@@ -612,6 +613,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--read-only", dest="read_only", action="store_true", default=None)
     ps.add_argument("--writable", dest="read_only", action="store_false")
     ps.add_argument("--verify", action="store_true", default=False)
+    ps.add_argument("--verify-async", action="store_true", default=False)
     ps.add_argument("--session-id", default=None)
     ps.add_argument("--parent-job-id", default=None)
     ps.add_argument("--parent-lane", default=None)

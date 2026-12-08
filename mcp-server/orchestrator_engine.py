@@ -14,11 +14,55 @@ from collections import deque
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 ORCHESTRATOR_ROLES = frozenset({"orchestrator", "coordinator"})
-VALID_MODES = frozenset({"auto", "single", "orchestrate", "midthink", "hyperthink"})
+VALID_MODES = frozenset({"auto", "single", "orchestrate", "midthink", "hyperthink", "interleaved"})
 HARD_MAX_DEPTH = 3
 DEFAULT_MAX_DEPTH = 2
 DEFAULT_MAX_CHILDREN = 16
 DEFAULT_MAX_WAVES = 6
+
+_TRIVIAL_CHECK_PART_RE = re.compile(
+    r"^\s*(?:true|:|exit(?:\s+0)?|echo\b.*|printf\b.*|test\s+1(?:\s*-eq\s*1)?|\[\s*1\s*\]|/(?:usr/)?bin/true)\s*;?\s*$",
+    re.I,
+)
+
+
+def is_trivial_done_check(cmd: str) -> bool:
+    """Reject placeholder done-check commands (`true`, `echo ok`, `exit 0`) that always pass."""
+    s = (cmd or "").strip()
+    if not s:
+        return True
+    parts = [p.strip() for p in re.split(r"&&|;|\n", s) if p.strip()]
+    return not parts or all(_TRIVIAL_CHECK_PART_RE.match(p) for p in parts)
+
+
+def build_ephemeral_goal_gestalt_anchor(
+    *,
+    objective: str,
+    done_check: str = "",
+    role: str = "implementer",
+    wave_idx: int = 1,
+    last_status: str = "",
+    blocker: str = "",
+) -> str:
+    """Compact bottom-of-context sandwich anchor (never mutates messages[0] / top charter)."""
+    obj_s = re.sub(r"\s+", " ", str(objective or "")).strip()[:220]
+    chk_s = re.sub(r"\s+", " ", str(done_check or "")).strip()[:220]
+    lines = [
+        f"<live_anchor role=\"{role}\" wave=\"{max(1, int(wave_idx))}\">",
+        f"North-Star Objective: {obj_s}",
+    ]
+    if last_status:
+        status_s = re.sub(r"\s+", " ", str(last_status)).strip()[:180]
+        lines.append(f"Last Check/State: {status_s}")
+    if blocker:
+        blocker_s = re.sub(r"\s+", " ", str(blocker)).strip()[:180]
+        lines.append(f"Active Blocker: {blocker_s}")
+    lines.append(f"Mandatory Done-Check: {chk_s or '(verify real tests/receipts cleanly; do NOT stop on partial completions)'}")
+    lines.append(
+        "Invariant & Gestalt Check: NEVER declare DONE on partial work; advance true objective & Done-Check cleanly (no polling loops or proxy shortcuts)."
+    )
+    lines.append("</live_anchor>")
+    return "\n".join(lines)
 
 # Matches raw tool-call XML/markup emitted directly as assistant text when a
 # local model failed to invoke the native tool-calling schema (e.g. `<tool_call><function=bash>`).
@@ -49,6 +93,9 @@ def resolve_execution_mode(
 
     if mode_l == "single":
         return "single", d, md
+
+    if mode_l == "interleaved":
+        return ("midthink", d, md)
 
     if mode_l in ("midthink", "hyperthink"):
         return (mode_l, d, md)
@@ -372,10 +419,12 @@ def build_orchestrator_protocol_block(
         f"{sub_policy_line}"
         "You MUST NOT try to do all multi-part exploration/implementation/verification solo in one flat turn.\n"
         "Instead, drive a multi-turn, multi-wave workflow and KEEP GOING until the objective is verified:\n"
-        "1. INTERLEAVED THINK-WHILE-RUNNING DISPATCH (WAVE 1): Do NOT think for 30K tokens before delegating, and do NOT block synchronously on `--wait` when you have independent reasoning or synthesis to do!\n"
-        "   - Fire independent `mode=single` leaf subagents FIRST with `wait=false` (<200ms non-blocking return: `explorer`/`researcher` at `low` effort, `implementer` with disjoint file scope + concrete `done_check`, `verifier`/`auditor` with live non-mutating bash).\n"
-        "   - Immediately continue reasoning, planning Wave 2, or working on non-dependent analysis in your NEXT `<think>` turn WHILE those workers execute concurrently across GPU cards (`preserve_thinking=true` keeps ~90%+ KV prefix cache hot).\n"
+        "1. INTERLEAVED THINK-WHILE-RUNNING & MIDTHINK DISPATCH (WAVE 1): Do NOT think for 30K tokens before delegating, and do NOT block synchronously when you have independent reasoning or synthesis to do!\n"
+        "   - For single-card leaves, fire independent `mode=single` workers FIRST with `wait=false` (<200ms). For hard architecture/verification/long-horizon reasoning, dispatch `mode=interleaved` (`midthink`) or `mode=hyperthink` so engines interleave mid-`<think>` forks with deterministic SymPy/Bash/Python oracles!\n"
+        "   - Use `--verify-async` / pipelined cross-card verification so Wave N verification on Card B overlaps Wave N+1 execution on Card A rather than ping-ponging serially.\n"
+        "   - Immediately continue reasoning or planning Wave 2 in your NEXT `<think>` turn WHILE those workers execute concurrently (`preserve_thinking=true` keeps ~90%+ KV prefix cache hot).\n"
         "   - Call `local_fleet_wait` ONLY at the join barrier when you actually need child outputs.\n"
+        "   - Never stop on partial completions: require non-trivial `done_check` exit 0 before emitting `SUBAGENT_RECEIPT: status=DONE`.\n"
         "   - Use native `local_fleet_spawn` / `local_fleet_fanout(wait=false)` / `local_fleet_wait` / `local_fleet_result` / "
         "`local_fleet_send` / `local_fleet_tree` tools when available; otherwise invoke via bash:\n"
         f"     `{cli_bin} spawn --parent-job-id {job_id}"
@@ -400,6 +449,10 @@ def build_orchestrator_protocol_block(
 def build_pending_children_followup_prompt(
     parent_job_id: str,
     child_summaries: Sequence[Dict[str, Any]],
+    *,
+    objective: str = "",
+    done_check: str = "",
+    wave_idx: int = 1,
 ) -> str:
     """Build an automatic continuation turn when an orchestrator paused before finishing child synthesis."""
     lines = [
@@ -418,4 +471,14 @@ def build_pending_children_followup_prompt(
         "Otherwise verify everything is complete and emit your final synthesis ending with: "
         "SUBAGENT_RECEIPT: status=DONE|BLOCKED evidence=<paths/checks/child_ids> next=<none|action>",
     ])
+    if objective:
+        lines.extend([
+            "",
+            build_ephemeral_goal_gestalt_anchor(
+                objective=objective,
+                done_check=done_check,
+                role="orchestrator",
+                wave_idx=wave_idx,
+            ),
+        ])
     return "\n".join(lines)
