@@ -151,7 +151,7 @@ export function writeModePrefs(patch, file = MODE_FILE) {
 export function isLocalZeroCostModel(providerOrId) {
   const s = String(providerOrId || '').trim();
   if (!s) return false;
-  return /(?:^|[/:@_-])(zeta-gpu1|zeta-gpu2|qwen4|flash-next|lfm3|router|subq|local|localhost|127\.0\.0\.1)(?:$|[/:@_-])/i.test(s);
+  return /(?:^|[/:@_-])(zeta-gpu1|zeta-gpu2|qwen4|flash-next|lfm3|router|cascade|openswarm|hybrid|hybrid-auto|hybrid-fast|hybrid-deep|subq|local|localhost|127\.0\.0\.1)(?:$|[/:@_-])/i.test(s);
 }
 
 function samePath(a, b) {

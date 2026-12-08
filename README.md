@@ -200,5 +200,9 @@ cd mcp-app-ui && npm install && node build.mjs
 cd ../electron-app && npm install && node build.mjs
 ```
 
+### 7. Unified Hybrid Virtual Models (`openswarm/hybrid-*`) & Inline Mid-`<think>` Forks
+- **`mcp-server/openswarm_proxy.py`**: exposes `openswarm/hybrid-auto`, `openswarm/hybrid-fast`, and `openswarm/hybrid-deep` on one OpenAI-compatible `:8020` endpoint for `pi`, `omp`, `codex`, `opencode`, and any OpenAI SDK client. Probes upstream `/health` + `/metrics`, routes cooperatively across primary/secondary GPUs (including `Hyper-Think v2` on `hybrid-deep`), normalizes per-card reasoning effort safely (`high` vs `medium`), and falls back seamlessly with zero errors when either GPU tier is offline.
+- **`pi-extension/sglang-midthink-forks.mjs`**: streaming parser (`MidThinkForkParser`) and bounded executor (`executeInlineFork`) that intercepts `<fork type="python|sympy|bash|lean4|verify|subagent|fanout">...</fork>` tags emitted mid-`<think>`, runs read-only checks or compute concurrently while thinking completes, and injects `<fork_results>` cleanly at `turn_end`.
+
 ## License
 Apache-2.0 (`LICENSE`).
