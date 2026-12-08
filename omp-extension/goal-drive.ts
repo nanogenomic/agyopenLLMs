@@ -78,7 +78,7 @@ function sessionKey(ctx?: ExtensionContext): string {
 }
 
 export default function ompGoalDriveExtension(pi: ExtensionAPI) {
-	const T = pi.typebox;
+	const T = pi.typebox.Type;
 	const prefs = readModePrefs();
 	const state = {
 		mode: normalizeDriveMode(process.env.OMP_DRIVE_MODE || process.env.PI_DRIVE_MODE, prefs.driveMode) as "strict" | "verify" | "off",
