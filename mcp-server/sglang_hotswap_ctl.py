@@ -116,11 +116,16 @@ def call_plugin_socket(port: int, cmd_obj: dict[str, Any]) -> dict[str, Any]:
     """Query `/tmp/sglang_hot_plugins_<port>.sock` on Zeta cleanly without exposing shell injection."""
     payload_b64 = __import__("base64").b64encode(json.dumps(cmd_obj).encode("utf-8")).decode("ascii")
     remote_py = (
-        "import base64,glob,json,socket; "
+        "import base64,glob,json,os,re,socket; "
         f"socks=sorted(glob.glob('/tmp/sglang_hot_plugins_{int(port)}*.sock')); "
         "req=base64.b64decode('" + payload_b64 + "'); "
         "out=[]; "
         "\nfor sp in socks:\n"
+        "  m=re.search(r'_pid(\\d+)\\.sock$', sp)\n"
+        "  if m and not os.path.exists(f'/proc/{m.group(1)}'):\n"
+        "    try: os.unlink(sp)\n"
+        "    except OSError: pass\n"
+        "    continue\n"
         "  try:\n"
         "    s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(3.0); s.connect(sp); s.sendall(req+b'\\n'); "
         "    buf=b'';\n"
