@@ -119,6 +119,11 @@ Full methodology, per-task deterministic oracle tables, and statistical CIs: **[
    - **Zero Prefix-Cache Busting Sandwich:** Emits the static epoch goal charter once per epoch (`before_agent_start`) while injecting a compact `<live_anchor>` (North-Star objective, recent milestones, mandatory done-check, anti-partial-completion invariant) at the very bottom via `pi.on("context")` / continuation turns without persisting or mutating `messages[0]`.
    - **One-Shot Startup Goal Bootstrap (`PI_BOOTSTRAP_GOAL_FILE`) + Strict Done-Check Rejection:** Consumes and unlinks startup goal specs on `session_start`, rejects placeholder checks (`true`, `echo ok`, `exit 0`) via `is_trivial_done_check`, supports `mode="interleaved"` (aliased to `midthink`) and non-blocking `verify_async=True` cross-card verification.
 
+7. **Verified Auto-Continue Drive Mode + Standing Goals & Mode UX (`pi-extension/drive-engine.mjs`, `omp-extension/goal-drive.ts`):**
+   - **Pre-Settle Verification Gate (`agent_before_settle` in `pi`, `session_stop` in `omp`):** Blocks premature stops on unverified edits, raw `<tool_call>` leaks, partial-completion handoffs, or failing `done_check` commands, forcing continuation until end-to-end verification exits `0`.
+   - **Standing Goals HUD & Mode Controls (`/drive`, `/continue`, `/mode`, `/goals`):** Persistent status badge (`🎯 DRIVE:strict+ · 🔀 coop-dual · ✓ check`) + above-editor standing-goal & verification widget, plus crash-safe local auto-resume via PID-checked Drive Leases (`~/.local/state/agent-drive/leases.json`).
+   - **Zero-Friction Interleaved Handoff Defaults:** Launchers export `PI_SWARM_TOPOLOGY=cooperative_dual`, `PI_SWARM_DEFAULT_MODE=interleaved`, `PI_SWARM_VERIFY_ASYNC=1`, and `PI_DRIVE_MODE=strict` automatically so handoffs run multi-card interleaved execution and async cross-card verification out of the box.
+
 ## Universal Any-CLI Workflow (Claude Code, Codex, Gemini CLI, Pi, OpenCode, Cursor, Terminal & Browser)
 
 ### Setup Any CLI (`--apply` to write with `.bak` backups; omit for dry-run)
