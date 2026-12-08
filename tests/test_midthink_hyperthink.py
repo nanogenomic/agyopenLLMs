@@ -276,3 +276,30 @@ def test_highest_intelligence_defaults_and_ui_hyperthink_bridge(monkeypatch):
     assert res_o["ok"] is True
     assert "cooperative_dual" in captured_cmds[0]
     assert "--no-verify" in captured_cmds[0]
+
+
+def test_zeta_8014_lease_acquire_and_release(monkeypatch, tmp_path):
+    fake_bin = tmp_path / "fleet-autodrive-fake"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    monkeypatch.setenv("LOCAL_SWARM_LEASE_8014_BIN", str(fake_bin))
+
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mt.subprocess, "run", fake_run)
+    with mt._zeta_8014_lease("87cd0bda", 4, ttl=120, base_url="http://127.0.0.1:8014/v1") as acq:
+        assert acq is True
+    assert len(calls) == 2
+    assert calls[0][:4] == [str(fake_bin), "lease-8014", "--lane", "87cd0bda"]
+    assert "--slots" in calls[0] and "4" in calls[0]
+    assert "--release" in calls[1]
+
+    # Non-:8014 endpoints skip leasing completely
+    calls.clear()
+    with mt._zeta_8014_lease("87cd0bda", 4, base_url="http://127.0.0.1:8012/v1") as acq2:
+        assert acq2 is False
+    assert calls == []

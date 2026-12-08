@@ -25,6 +25,7 @@ Upgrades in Hyper-Think v2:
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import http.client
 import json
 import os
@@ -39,7 +40,7 @@ import urllib.parse
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 _FORK_TYPES = ("python", "sympy", "bash", "lean4", "verify", "subagent", "fanout")
 _SHORT_TYPES_PAT = "|".join(_FORK_TYPES)
@@ -1194,6 +1195,56 @@ def run_midthink_session(
     }
 
 
+@contextlib.contextmanager
+def _zeta_8014_lease(
+    lane: str,
+    slots: int,
+    ttl: int = 300,
+    *,
+    base_url: str = "",
+) -> Iterator[bool]:
+    """Acquire and deterministically release a Zeta :8014 cooperative burst lease when available."""
+    if slots <= 0 or (base_url and ":8014" not in base_url):
+        yield False
+        return
+    lease_bin = (os.environ.get("LOCAL_SWARM_LEASE_8014_BIN") or "").strip()
+    if not lease_bin:
+        cand = Path.home() / ".local" / "bin" / "fleet-autodrive"
+        lease_bin = str(cand) if cand.is_file() else (shutil.which("fleet-autodrive") or "")
+    if not lease_bin:
+        yield False
+        return
+    lane_arg = (lane or "hyperthink").strip() or "hyperthink"
+    acquired = False
+    try:
+        res = subprocess.run(
+            [lease_bin, "lease-8014", "--lane", lane_arg, "--slots", str(int(slots)), "--ttl", str(int(ttl))],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        acquired = res.returncode == 0
+        if not acquired:
+            print(f"[midthink] lease-8014 acquire rc={res.returncode}: {(res.stderr or res.stdout).strip()[:160]}", file=sys.stderr)
+    except Exception as exc:
+        print(f"[midthink] lease-8014 warning: {exc}", file=sys.stderr)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                subprocess.run(
+                    [lease_bin, "lease-8014", "--lane", lane_arg, "--release"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception as exc:
+                print(f"[midthink] lease-8014 release warning: {exc}", file=sys.stderr)
+
+
 def run_hyperthink_session(
     *,
     task: str,
@@ -1268,7 +1319,13 @@ def run_hyperthink_session(
             lean4_fn=lean4_fn,
         )
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=k) as pool:
+    lease_lane = (os.environ.get("LOCAL_SWARM_PARENT_LANE") or "").strip() or "hyperthink"
+    lease_cm = (
+        _zeta_8014_lease(lease_lane, min(k, 8), ttl=300, base_url=swarm_base_url)
+        if stream_fn is _stream_chat_completion_sse
+        else contextlib.nullcontext()
+    )
+    with lease_cm, concurrent.futures.ThreadPoolExecutor(max_workers=k) as pool:
         futs = {pool.submit(_run_branch, i): i for i in range(k)}
         for fut in concurrent.futures.as_completed(futs):
             idx = futs[fut]
