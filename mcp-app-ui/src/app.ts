@@ -1416,24 +1416,24 @@ function startMasterFleetRouter(): void {
 function applyTopologyPreset(preset: TopologyPreset, syncModal = true): void {
   topologyPreset = preset;
   if (preset === "cooperative") {
-    compModel = "flash-next";
-    compEffort = "medium";
+    compModel = "qwen4";
+    compEffort = "high";
     compRole = "orchestrator";
     compExecMode = "orchestrate";
-    compSubModel = "qwen4";
-    compSubEffort = "high";
+    compSubModel = "auto";
+    compSubEffort = "auto";
     compSubBackend = "pi";
     compVerify = true;
     if (syncModal) {
-      swarmOrchModel = "flash-next";
-      swarmOrchEffort = "medium";
-      swarmModel = "qwen4";
-      swarmEffort = "high";
+      swarmOrchModel = "qwen4";
+      swarmOrchEffort = "high";
+      swarmModel = "auto";
+      swarmEffort = "auto";
       swarmSubBackend = "pi";
       swarmRole = "implementer";
       swarmVerify = true;
     }
-    showToast("Strategy: Cooperative Dual (FN 2M Orch → Q4 High Subs + Verify)");
+    showToast("Strategy: Dual-GPU Balanced (Q4 High Orch + Multi-Card Workers + Verify)");
   } else if (preset === "adaptive-optimal") {
     compModel = String(adaptiveDecision?.plan?.model || "auto");
     compEffort = String(adaptiveDecision?.plan?.effort || "auto");
@@ -4842,8 +4842,8 @@ function renderAll(): void {
               <div class="composer-selectors">
                 <label class="sel-group">Routing Strategy
                   <select id="sel-topology" class="sel-input" title="High-level multi-GPU routing & orchestration strategy">
-                    <option value="cooperative">Cooperative Dual (Recommended: FN 2M Orch + Qwen4 High Subs + Verify)</option>
-                    <option value="adaptive-optimal">Adaptive Optimal (fleet-route Priors + Auto-Escalate)</option>
+                    <option value="adaptive-optimal">Adaptive Optimal (Recommended: Q4 High Orch + Dual-Card Spill + FN Low Scouts)</option>
+                    <option value="cooperative">Dual-GPU Balanced (Q4 High Orch + Multi-Card Workers + Cross-Card Verify)</option>
                     <option value="midthink">Interleaved Mid-Think (FN &lt;-&gt; Q4 + Python/Bash Oracles)</option>
                     <option value="hyperthink">Hyper-Think v2 (K-Branch Swarm + Cross-Card Critic)</option>
                     <option value="multi-card">Multi-Card Spread (Auto-Balance Healthy GPUs)</option>

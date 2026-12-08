@@ -236,7 +236,16 @@ function stripFenced(text) {
 }
 
 const RAW_TOOL_CALL_RE = /(?:<\s*tool_call\b|<\s*function\s*=\s*[a-zA-Z0-9_-]+|<\s*parameter\s*=\s*[a-zA-Z0-9_-]+|"tool_call"\s*:\s*\{)/i;
-const PARTIAL_COMPLETION_RE = /(?:\b(?:just\s+)?say\s+the\s+word\b|\blet\s+me\s+know\s+if\s+you\s+(?:want|would\s+like)\b|\bwould\s+you\s+like\s+me\s+to\b|\bnot\s+yet\s+(?:verified|tested|run)\b|\bpartially\s+(?:implemented|complete|done)\b|^\s*(?:next\s+steps|remaining\s+steps|todo)\s*:|\bunless\s+you\s+want\s+to\s+greenlight\b|\bready\s+to\s+kick\s+off\b|\bstanding\s+by(?:\s+for\s+(?:your|the)\s+go-ahead)?\b|\bready\s+to\s+[^.!?\n]{3,140}\b(?:once|whenever|when)\s+you(?:'d|\s+would|\s+want|\s+tell|\s+give|\s+direct|\s+are\s+ready)\b|\b(?:once|whenever)\s+you(?:'d|\s+would)\s+like\s+to\s+(?:launch|direct|run|start|dispatch|proceed|wire|execute|kick\s+off|continue)\b|\b(?:once|when)\s+you\s+(?:tell\s+me|give\s+the\s+(?:go|word|green\s+light)|say\s+(?:go|when))\b|\bwant\s+me\s+to\b|\boption\s+[1a]\b[^.!?\n]{1,90}\bor\b[^.!?\n]{1,40}\boption\s+[2b]\b)/im;
+const REAL_HUMAN_GATE_RE = /(?:\bduo\b|\bsudo\b|\b2fa\b|\bmfa\b|\bpassphrase\b|\bpassword\s+prompt\b|enter\s+password\s+securely|orchee[\s›>]+settings[\s›>]+secrets|missing\s+credentials?|\bapi\s+key\b.*\bmissing\b|\bsend\s+(?:the\s+)?email\s+to\b|\bexternal\s+send\b|\bcharge\s+\$|\bbilling\b|\bconfirm\s+(?:destructive|deletion|rm\s+-rf|force[\s-]push|overwrite)\b|\bonce\s+you(?:'ve|\s+have)\s+(?:swapped|plugged|unplugged|rebooted|connected|clicked|approved)\b)/i;
+const MENU_PUNT_RE = /(?:\bwhich\s+of\s+(?:these|those|them)\s+(?:do\s+you\s+want|would\s+you\s+like|should)|\bwhich\s+(?:one|track|option|lane|item|step)s?\s+(?:do\s+you\s+want|would\s+you\s+like|should)\s+(?:me\s+to\s+|us\s+to\s+)?(?:kick\s+off|start|run|execute|do|launch|tackle)\s*(?:first)?\b|\bdo\s+you\s+want\s+(?:me|us)\s+to\s+(?:kick\s+off|start|run|execute|do|launch)\s+(?:all|one|any|which)\s+of\s+(?:these|those)\b|(?:^|\n)\s*1\.\s+[^\n]+(?:\n\s*[2-5]\.\s+[^\n]+){1,4}[\s\S]{0,160}\?\s*(?:\[AWAITING_HUMAN_GATE\])?\s*$)/im;
+const PARTIAL_COMPLETION_RE = /(?:\b(?:just\s+)?say\s+the\s+word\b|\blet\s+me\s+know\s+if\s+you\s+(?:want|would\s+like)\b|\bwould\s+you\s+like\s+me\s+to\b|\bnot\s+yet\s+(?:verified|tested|run)\b|\bpartially\s+(?:implemented|complete|done)\b|^\s*(?:next\s+steps|remaining\s+steps|todo)\s*:|\bunless\s+you\s+want\s+to\s+greenlight\b|\bready\s+to\s+kick\s+off\b|\bstanding\s+by(?:\s+for\s+(?:your|the)\s+go-ahead)?\b|\bready\s+to\s+[^.!?\n]{3,140}\b(?:once|whenever|when)\s+you(?:'d|\s+would|\s+want|\s+tell|\s+give|\s+direct|\s+are\s+ready)\b|\b(?:once|whenever)\s+you(?:'d|\s+would)\s+like\s+to\s+(?:launch|direct|run|start|dispatch|proceed|wire|execute|kick\s+off|continue)\b|\b(?:once|when)\s+you\s+(?:tell\s+me|give\s+the\s+(?:go|word|green\s+light)|say\s+(?:go|when))\b|\bwant\s+me\s+to\b|\boption\s+[1a]\b[^.!?\n]{1,90}\bor\b[^.!?\n]{1,40}\boption\s+[2b]\b|\bwhich\s+of\s+(?:these|those|them)\s+(?:do\s+you\s+want|would\s+you\s+like|should))/im;
+
+export function hasValidatedHumanGate(text) {
+  const clean = stripFenced(text);
+  const window = clean.slice(-1200);
+  if (!/\[AWAITING_HUMAN_GATE\]/.test(clean)) return false;
+  return REAL_HUMAN_GATE_RE.test(window) && !MENU_PUNT_RE.test(window) && !/\boption\s+[1a]\b[^.!?\n]{1,90}\bor\b[^.!?\n]{1,40}\boption\s+[2b]\b/i.test(window);
+}
 const VERIFY_CMD_RE = /\b(?:pytest|py_compile|python3?\s+-m\s+(?:pytest|unittest|py_compile)|node\s+test[-_]|bun\s+test|npm\s+test|pnpm\s+test|yarn\s+test|cargo\s+test|go\s+test|tsc\b|mypy\b|ruff\b|flake8\b|make\s+test|bash\s+-n|ml-deep-kernel-scan|git\s+diff\s+--check|done[-_]check)\b/i;
 const EDIT_TOOL_NAMES = new Set(['edit', 'write', 'apply_patch', 'edit_file', 'write_file', 'str_replace', 'notebook_edit']);
 
@@ -279,8 +288,19 @@ export async function evaluateBeforeSettle({
   if (!hadUnverifiedEdits && /\[DONE_QA\]/.test(String(lastAssistantText || ''))) {
     return { continue: false, kind: 'done_qa_marker', reason: 'explicit [DONE_QA] with zero unverified edits' };
   }
-  if (!hadUnverifiedEdits && /\[AWAITING_HUMAN_GATE\]/.test(String(lastAssistantText || ''))) {
-    return { continue: false, kind: 'awaiting_human_gate', reason: 'explicit [AWAITING_HUMAN_GATE] pause' };
+  if (/\[AWAITING_HUMAN_GATE\]/.test(String(lastAssistantText || ''))) {
+    if (!hadUnverifiedEdits && hasValidatedHumanGate(lastAssistantText)) {
+      return { continue: false, kind: 'awaiting_human_gate', reason: 'validated [AWAITING_HUMAN_GATE] pause' };
+    }
+    if (forcedCount < maxForced) {
+      return {
+        continue: true,
+        kind: 'fake_human_gate_menu',
+        reason: 'unsubstantiated [AWAITING_HUMAN_GATE] or reversible choice menu',
+        prompt:
+          '[DRIVE ANTI-STOP] Do NOT emit `[AWAITING_HUMAN_GATE]` or a choice menu without real Duo/sudo/2FA/Secret/external-send/billing/hardware evidence (and never while edits are unverified). Execute ALL safe reversible tracks autonomously now.',
+      };
+    }
   }
 
   if (hasRawToolCallLeak(lastAssistantText) && forcedCount < maxForced) {

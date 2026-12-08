@@ -416,13 +416,15 @@ def select_fleet_card(
                 if (alias == "qwen4" or tier == "tier2" or st["max_slots"] >= 16) and st["load_ratio"] < 0.78:
                     score -= 0.38
         elif topo == "qwen4_primary":
-            # Default fleet topology: Qwen4 / high-slot cards first up to ~78% load, then spill smoothly to all cards
+            # Balanced Qwen4-first: use Qwen4 when light, then spill fast scouts/overflow cleanly onto Flash-Next (:8012)
+            # instead of starving GPU2 until Qwen4 hits 78% (25 slots)!
             if not reqs["needs_vision"] and not reqs["needs_long_ctx"]:
-                if (alias == "qwen4" or st["max_slots"] >= 16) and st["load_ratio"] < 0.78:
+                spill_threshold = 0.14 if (reqs["is_fast_scout"] or reqs["is_verifier"]) else 0.35
+                if (alias == "qwen4" or st["max_slots"] >= 16) and st["load_ratio"] < spill_threshold:
                     score -= 0.36
         else:
             # hybrid_external or unknown: balanced Qwen4-first with smooth multi-card spillover
-            if (alias == "qwen4" or st["max_slots"] >= 16) and st["load_ratio"] < 0.70:
+            if (alias == "qwen4" or st["max_slots"] >= 16) and st["load_ratio"] < 0.35:
                 score -= 0.22
 
         # Fast-scout bonus for high-slot fast engines
