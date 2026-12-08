@@ -10150,7 +10150,7 @@ def _handle_standalone_mcp_tool(name: str, args: dict[str, Any], engine: Any) ->
         if a.get("done_check"):
             cmd.extend(["--done-check", str(a["done_check"])])
     elif nm == "local_swarm_orchestrate":
-        cmd.extend(["orchestrate", "--objective", str(a.get("objective") or ""), "--topology", str(a.get("topology") or "multi_card_spread"), "--model", str(a.get("model") or "auto"), "--effort", str(a.get("effort") or "auto"), "--backend", str(a.get("backend") or "pi"), "--cwd", str(a.get("cwd") or str(Path.home())), "--timeout", str(int(a.get("timeout_s") or 900))])
+        cmd.extend(["orchestrate", "--objective", str(a.get("objective") or ""), "--topology", str(a.get("topology") or "cooperative_dual"), "--model", str(a.get("model") or "auto"), "--effort", str(a.get("effort") or "auto"), "--backend", str(a.get("backend") or "pi"), "--cwd", str(a.get("cwd") or str(Path.home())), "--timeout", str(int(a.get("timeout_s") or 900))])
         if a.get("subagent_model"):
             cmd.extend(["--subagent-model", str(a["subagent_model"])])
         if a.get("subagent_effort"):
@@ -10167,7 +10167,9 @@ def _handle_standalone_mcp_tool(name: str, args: dict[str, Any], engine: Any) ->
             cmd.extend(["--done-check", str(a["done_check"])])
         if a.get("parent_lane"):
             cmd.extend(["--parent-lane", str(a["parent_lane"])])
-        if a.get("verify"):
+        if a.get("verify") is False:
+            cmd.append("--no-verify")
+        elif a.get("verify"):
             cmd.append("--verify")
     elif nm == "local_swarm_midthink":
         cmd.extend([
@@ -10182,6 +10184,33 @@ def _handle_standalone_mcp_tool(name: str, args: dict[str, Any], engine: Any) ->
         ])
         if a.get("allow_python") is False:
             cmd.append("--no-python")
+        if a.get("allow_bash") is False:
+            cmd.append("--no-bash")
+        if a.get("allow_lean4"):
+            cmd.append("--allow-lean4")
+        if a.get("parent_lane"):
+            cmd.extend(["--parent-lane", str(a["parent_lane"])])
+    elif nm == "local_swarm_hyperthink":
+        cmd.extend([
+            "hyperthink",
+            "--task", str(a.get("task") or a.get("objective") or ""),
+            "--branches", str(int(a.get("k_branches") or a.get("branches") or 4)),
+            "--swarm-model", str(a.get("swarm_model") or "qwen4"),
+            "--swarm-effort", str(a.get("swarm_effort") or "low"),
+            "--critic-model", str(a.get("critic_model") or "flash-next"),
+            "--critic-effort", str(a.get("critic_effort") or "medium"),
+            "--max-rounds", str(int(a.get("max_rounds") or 4)),
+            "--cwd", str(a.get("cwd") or str(Path.home())),
+            "--timeout", str(int(a.get("timeout_s") or 600)),
+        ])
+        if a.get("allow_python") is False:
+            cmd.append("--no-python")
+        if a.get("allow_bash") is False:
+            cmd.append("--no-bash")
+        if a.get("allow_lean4"):
+            cmd.append("--allow-lean4")
+        if a.get("force_critic"):
+            cmd.append("--force-critic")
         if a.get("parent_lane"):
             cmd.extend(["--parent-lane", str(a["parent_lane"])])
     elif nm == "local_subagent_fanout":

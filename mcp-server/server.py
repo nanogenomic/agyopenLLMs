@@ -3776,7 +3776,7 @@ async def local_subagent_cancel(job_id: str, cascade: bool = True) -> types.Call
 async def local_swarm_orchestrate(
     objective: str,
     cwd: Optional[str] = None,
-    topology: str = "multi_card_spread",
+    topology: str = "cooperative_dual",
     model: str = "auto",
     effort: str = "auto",
     backend: str = "pi",
@@ -3786,7 +3786,7 @@ async def local_swarm_orchestrate(
     max_depth: int = DEFAULT_MAX_DEPTH,
     max_children: int = DEFAULT_MAX_CHILDREN,
     max_waves: int = DEFAULT_MAX_WAVES,
-    verify: bool = False,
+    verify: bool = True,
     done_check: str = "",
     timeout_s: int = 900,
     wait: bool = False,
@@ -3845,7 +3845,7 @@ async def local_swarm_orchestrate(
     title="Launch Mid-Think Streaming Fork & Cross-Card Verifier",
     description=(
         "Launch a Mid-Think Fork session (`mode='midthink'`, $0 cloud quota) that streams primary reasoning "
-        "over SSE and concurrently executes `<fork type='python|verify|subagent'>` calls on the OTHER healthy "
+        "over SSE and concurrently executes `<fork type='python|sympy|bash|lean4|verify|subagent|fanout'>` calls on the OTHER healthy "
         "local GPU card while the primary model keeps thinking, preserving 99%+ SGLang KV prefix cache across `<join/>` rounds."
     ),
     meta=APP_CALLABLE_META,
@@ -3857,7 +3857,7 @@ async def local_swarm_midthink(
     cross_model: str = "auto",
     max_rounds: int = 5,
     allow_python: bool = True,
-    allow_bash: bool = False,
+    allow_bash: bool = True,
     allow_lean4: bool = False,
     cwd: Optional[str] = None,
     parent_lane: Optional[str] = None,
@@ -3916,7 +3916,7 @@ async def local_swarm_hyperthink(
     critic_effort: str = "medium",
     max_rounds: int = 4,
     allow_python: bool = True,
-    allow_bash: bool = False,
+    allow_bash: bool = True,
     allow_lean4: bool = False,
     force_critic: bool = False,
     cwd: Optional[str] = None,

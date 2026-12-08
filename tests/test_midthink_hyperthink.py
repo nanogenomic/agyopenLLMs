@@ -206,6 +206,73 @@ def test_orchestrator_mode_and_ctl_hyperthink_cli():
     assert "hyperthink" in oe.VALID_MODES
     assert oe.resolve_execution_mode("orchestrator", "hyperthink") == ("hyperthink", 0, 2)
     ctl = MCP_DIR / "bin" / "local-subagent-ctl"
-    for subcmd in ("midthink", "hyperthink"):
+    for subcmd in ("midthink", "hyperthink", "orchestrate"):
         hp = subprocess.run([sys.executable, str(ctl), subcmd, "--help"], capture_output=True, text=True, check=False)
         assert hp.returncode == 0, hp.stderr
+        if subcmd == "orchestrate":
+            assert "--no-verify" in hp.stdout
+        else:
+            assert "--no-bash" in hp.stdout
+
+
+def test_highest_intelligence_defaults_and_ui_hyperthink_bridge(monkeypatch):
+    import importlib.machinery
+    import importlib.util
+    import inspect
+    import types
+
+    sys.path.insert(0, str(MCP_DIR))
+    import server as srv
+
+    sig_orch = inspect.signature(srv.local_swarm_orchestrate)
+    assert sig_orch.parameters["topology"].default == "cooperative_dual"
+    assert sig_orch.parameters["verify"].default is True
+
+    sig_mt = inspect.signature(srv.local_swarm_midthink)
+    assert sig_mt.parameters["allow_bash"].default is True
+
+    sig_ht = inspect.signature(srv.local_swarm_hyperthink)
+    assert sig_ht.parameters["allow_bash"].default is True
+
+    ui_path = MCP_DIR.parent / "viewer-server" / "local-swarm-ui"
+    loader = importlib.machinery.SourceFileLoader("local_swarm_ui_test", str(ui_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    v = importlib.util.module_from_spec(spec)
+    loader.exec_module(v)
+
+    ctl = MCP_DIR / "bin" / "local-subagent-ctl"
+    captured_cmds = []
+    monkeypatch.setattr(v, "_resolve_swarm_ctl_bin", lambda: str(ctl))
+    monkeypatch.setattr(
+        v.subprocess,
+        "run",
+        lambda cmd, **kw: captured_cmds.append(cmd) or types.SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr=""),
+    )
+    res = v._handle_standalone_mcp_tool(
+        "local_swarm_hyperthink",
+        {
+            "task": "Solve hard verification task",
+            "k_branches": 6,
+            "swarm_model": "qwen4",
+            "critic_model": "flash-next",
+            "force_critic": True,
+            "allow_lean4": True,
+        },
+        types.SimpleNamespace(get_state=lambda: {"engines": []}),
+    )
+    assert res["ok"] is True
+    assert captured_cmds and "hyperthink" in captured_cmds[0]
+    assert "--branches" in captured_cmds[0] and "6" in captured_cmds[0]
+    assert "--force-critic" in captured_cmds[0]
+    assert "--allow-lean4" in captured_cmds[0]
+
+    captured_cmds.clear()
+    res_o = v._handle_standalone_mcp_tool(
+        "local_swarm_orchestrate",
+        {"objective": "Build & verify", "verify": False},
+        types.SimpleNamespace(get_state=lambda: {"engines": []}),
+    )
+    assert res_o["ok"] is True
+    assert "cooperative_dual" in captured_cmds[0]
+    assert "--no-verify" in captured_cmds[0]
