@@ -55,7 +55,7 @@ VALID_EFFORTS_BY_MODEL: Dict[str, Set[str]] = {
 
 READ_ONLY_DEFAULT_ROLES = frozenset({"explorer", "researcher", "verifier", "auditor", "reviewer"})
 VERIFIER_LIKE_ROLES = frozenset({"verifier", "auditor", "reviewer"})
-VALID_TRACK_MODES = frozenset({"auto", "single", "orchestrate", "midthink"})
+VALID_TRACK_MODES = frozenset({"auto", "single", "orchestrate", "midthink", "hyperthink"})
 
 # Heuristic detector for explorer prompts that actually need shell execution (curl, pytest, git, ssh, etc.)
 _SHELL_NEEDED_RE = re.compile(

@@ -111,6 +111,10 @@ Full methodology, per-task deterministic oracle tables, and statistical CIs: **[
 4. **Reusable Four-Track Parallel Swarm Harness (`mcp-server/four_track_harness.py`, `local-four-track`):**
    - One-command multi-wave DAG harness (`local-four-track init-spec|validate|run|quick` or `local-subagent-ctl four-track ...`) with file-safe prompts, pre-flight Kahn DAG + disjoint `owned_files` collision guard, strict per-model effort validation, automatic `explorer -> auditor` capability routing, cross-card verifier handoff, bounded 1-shot self-healing retry on raw `<tool_call>` leaks / verifier theater, and unified SHA-256 receipts. See **[`docs/FOUR_TRACK_RECIPE.md`](docs/FOUR_TRACK_RECIPE.md)**.
 
+5. **Hyper-Think v2 & Programmatic Mid-Think Oracles (`mcp-server/midthink_engine.py`, `local_swarm_hyperthink`):**
+   - **7 Mid-`<think>` Fork Types:** `<fork type="python">` (isolated sandbox), `<fork type="sympy">` (preloaded exact rational/SymPy algebra), `<fork type="bash">` (guarded strictly read-only `pytest`/`rg`/`git` inspection), `<fork type="lean4">` (AXLE formal Lean 4 check with proprietary-string guard), `<fork type="verify">` (cross-card verifier), `<fork type="subagent">`, and `<fork type="fanout">` (up to 8 parallel cross-card subagents).
+   - **3-Tier Hyper-Think Loop (`mode="hyperthink"`):** Launches `K=2..16` prefix-shared `qwen4` (`:8014`) branches armed with deterministic mid-`<think>` oracles, checks canonical oracle-weighted consensus for fast early exit, and escalates disagreements to a cross-card `flash-next` (`:8012`) adversarial critic + synthesizer (`8/8` `100.0%` on `FN-Ops+Q4 MidThink v2` across the 8 hardest frontier problems, `49.3×` faster on `I01`; **`27,484 tok/s`** FP8 / **`28,137 tok/s`** Qwen-vocab 1.8B parallel block decode directly measured on 1× RTX PRO 6000).
+
 ## Universal Any-CLI Workflow (Claude Code, Codex, Gemini CLI, Pi, OpenCode, Cursor, Terminal & Browser)
 
 ### Setup Any CLI (`--apply` to write with `.bak` backups; omit for dry-run)

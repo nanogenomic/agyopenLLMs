@@ -61,7 +61,7 @@ from mcp.server.mcpserver import MCPServer
 
 from engines import _VISION_OR_LONG_CTX_RE, format_models_text, probe_all_engines, resolve_effort_for_alias, resolve_target_model
 from fleet_scheduler import compute_fleet_concurrency_budget
-from midthink_engine import run_midthink_session
+from midthink_engine import run_hyperthink_session, run_midthink_session
 from orchestrator_engine import (
     DEFAULT_MAX_CHILDREN,
     DEFAULT_MAX_DEPTH,
@@ -1220,6 +1220,9 @@ def _execute_single_backend_turn(
                 cross_alias=str((cross_e or {}).get("alias") or p_alias),
                 max_rounds=int(spec.get("max_rounds") or 5),
                 allow_python=bool(spec.get("allow_python", True)),
+                allow_bash=bool(spec.get("allow_bash", False)),
+                allow_lean4=bool(spec.get("allow_lean4", False)),
+                cwd=str(work_dir),
                 log_path=log_path,
                 timeout_s=float(turn_timeout_s),
             )
@@ -1235,6 +1238,52 @@ def _execute_single_backend_turn(
             status = "error"
             exit_code = 1
             err_msg = f"midthink error: {type(exc).__name__}: {exc}"
+    elif mode == "hyperthink":
+        try:
+            snap_h = _cached_probe(timeout=0.35) or {}
+            engs_h = [e for e in (snap_h.get("engines") or []) if e.get("up")]
+            s_alias = str(routing.get("resolved_alias") or "qwen4")
+            req_critic = str(spec.get("cross_model") or "auto").strip().lower()
+            critic_e = None
+            if req_critic and req_critic != "auto":
+                critic_e = next((e for e in engs_h if str(e.get("alias") or "").lower() == req_critic), None)
+            if critic_e is None:
+                want_other = "flash-next" if s_alias == "qwen4" else "qwen4"
+                critic_e = next((e for e in engs_h if str(e.get("alias") or "").lower() == want_other), None)
+            if critic_e is None and engs_h:
+                critic_e = next((e for e in engs_h if str(e.get("alias") or "").lower() != s_alias), engs_h[0])
+            ht_res = run_hyperthink_session(
+                task=prompt_text,
+                swarm_base_url=str(routing.get("base_url") or ""),
+                swarm_model_id=str(routing.get("model_id") or ""),
+                swarm_alias=s_alias,
+                swarm_effort=effort,
+                critic_base_url=str((critic_e or {}).get("base_url") or routing.get("base_url") or ""),
+                critic_model_id=str((critic_e or {}).get("model") or (critic_e or {}).get("default_model") or routing.get("model_id") or ""),
+                critic_alias=str((critic_e or {}).get("alias") or s_alias),
+                critic_effort=str(spec.get("critic_effort") or "medium"),
+                k_branches=int(spec.get("k_branches") or 4),
+                max_rounds_per_branch=int(spec.get("max_rounds") or 4),
+                allow_python=bool(spec.get("allow_python", True)),
+                allow_bash=bool(spec.get("allow_bash", False)),
+                allow_lean4=bool(spec.get("allow_lean4", False)),
+                cwd=str(work_dir),
+                force_critic=bool(spec.get("force_critic", False)),
+                log_path=log_path,
+                timeout_s=float(turn_timeout_s),
+            )
+            status = "done" if ht_res.get("ok") else "error"
+            exit_code = 0 if ht_res.get("ok") else 1
+            answer = str(ht_res.get("answer") or "")
+            turns = int(ht_res.get("k_branches") or 4)
+            tool_calls = list(ht_res.get("tool_calls") or [])
+            usage = dict(ht_res.get("usage") or {})
+            stop_reason = "hyperthink_critic" if ht_res.get("escalated_to_critic") else "hyperthink_consensus"
+            err_msg = None if ht_res.get("ok") else "hyperthink returned empty answer"
+        except Exception as exc:
+            status = "error"
+            exit_code = 1
+            err_msg = f"hyperthink error: {type(exc).__name__}: {exc}"
     elif backend == "pi":
         if not PI_LOCAL_BIN.is_file() or not os.access(PI_LOCAL_BIN, os.X_OK):
             err_msg = f"pi-local executable not found at {PI_LOCAL_BIN}"
@@ -2148,6 +2197,11 @@ def _spawn_job_record_and_spec(
     cross_model: str = "auto",
     max_rounds: int = 5,
     allow_python: bool = True,
+    allow_bash: bool = False,
+    allow_lean4: bool = False,
+    k_branches: int = 4,
+    critic_effort: str = "medium",
+    force_critic: bool = False,
 ) -> Dict[str, Any]:
     _ensure_state_dirs()
     job_id = f"sub-{uuid.uuid4().hex[:10]}"
@@ -2362,6 +2416,11 @@ def _spawn_job_record_and_spec(
         "cross_model": str(cross_model or "auto"),
         "max_rounds": max(1, min(int(max_rounds or 5), 12)),
         "allow_python": bool(allow_python),
+        "allow_bash": bool(allow_bash),
+        "allow_lean4": bool(allow_lean4),
+        "k_branches": max(2, min(int(k_branches or 4), 16)),
+        "critic_effort": str(critic_effort or "medium"),
+        "force_critic": bool(force_critic),
         "gestalt_included": gestalt_included,
         "custom_api": custom_api,
         "read_only": eff_ro,
@@ -2409,6 +2468,11 @@ def _spawn_job_record_and_spec(
         "cross_model": str(cross_model or "auto"),
         "max_rounds": max(1, min(int(max_rounds or 5), 12)),
         "allow_python": bool(allow_python),
+        "allow_bash": bool(allow_bash),
+        "allow_lean4": bool(allow_lean4),
+        "k_branches": max(2, min(int(k_branches or 4), 16)),
+        "critic_effort": str(critic_effort or "medium"),
+        "force_critic": bool(force_critic),
         "gestalt_included": gestalt_included,
         "custom_api": custom_api,
         "model": resolved["resolved_alias"],
@@ -2874,6 +2938,11 @@ async def local_subagent_spawn(
     cross_model: str = "auto",
     max_rounds: int = 5,
     allow_python: bool = True,
+    allow_bash: bool = False,
+    allow_lean4: bool = False,
+    k_branches: int = 4,
+    critic_effort: str = "medium",
+    force_critic: bool = False,
 ) -> types.CallToolResult:
     t0 = time.perf_counter()
     err, task_s, role_norm, backend_norm, work_dir, t_clamped = _validate_spawn_args(
@@ -2929,6 +2998,11 @@ async def local_subagent_spawn(
             cross_model=cross_model,
             max_rounds=max_rounds,
             allow_python=allow_python,
+            allow_bash=allow_bash,
+            allow_lean4=allow_lean4,
+            k_branches=k_branches,
+            critic_effort=critic_effort,
+            force_critic=force_critic,
         )
     except ValueError as vexc:
         return types.CallToolResult(
@@ -3783,6 +3857,8 @@ async def local_swarm_midthink(
     cross_model: str = "auto",
     max_rounds: int = 5,
     allow_python: bool = True,
+    allow_bash: bool = False,
+    allow_lean4: bool = False,
     cwd: Optional[str] = None,
     parent_lane: Optional[str] = None,
     wait: bool = False,
@@ -3803,6 +3879,8 @@ async def local_swarm_midthink(
         cross_model=cross_model,
         max_rounds=max_rounds,
         allow_python=allow_python,
+        allow_bash=allow_bash,
+        allow_lean4=allow_lean4,
     )
     if spawn_res.is_error or not wait:
         return spawn_res
@@ -3815,6 +3893,69 @@ async def local_swarm_midthink(
     final_ans = ((wait_res.get("results") or [{}])[0]).get("answer") or ""
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=f"Mid-Think Fork `{jid}` finished.\n\n{final_ans[:8000]}")],
+        structured_content=wait_res,
+    )
+
+
+@mcp.tool(
+    name="local_swarm_hyperthink",
+    title="Launch 3-Tier Parallel Hyper-Think Swarm + Cross-Card Critic",
+    description=(
+        "Launch Hyper-Think v2 (`mode='hyperthink'`, $0 cloud quota): K prefix-shared parallel fast "
+        "branches armed with live mid-`<think>` Python/SymPy/Bash/Lean4 deterministic oracles, "
+        "followed by oracle-weighted consensus or escalation to a cross-card adversarial critic."
+    ),
+    meta=APP_CALLABLE_META,
+)
+async def local_swarm_hyperthink(
+    task: str,
+    k_branches: int = 4,
+    swarm_model: str = "qwen4",
+    swarm_effort: str = "low",
+    critic_model: str = "flash-next",
+    critic_effort: str = "medium",
+    max_rounds: int = 4,
+    allow_python: bool = True,
+    allow_bash: bool = False,
+    allow_lean4: bool = False,
+    force_critic: bool = False,
+    cwd: Optional[str] = None,
+    parent_lane: Optional[str] = None,
+    wait: bool = False,
+    timeout_s: int = 600,
+) -> types.CallToolResult:
+    spawn_res = await local_subagent_spawn(
+        task=task,
+        role="orchestrator",
+        mode="hyperthink",
+        model=swarm_model,
+        effort=swarm_effort,
+        backend="pi",
+        cwd=cwd,
+        read_only=False,
+        verify=False,
+        timeout_s=timeout_s,
+        parent_lane=parent_lane,
+        cross_model=critic_model,
+        max_rounds=max_rounds,
+        allow_python=allow_python,
+        allow_bash=allow_bash,
+        allow_lean4=allow_lean4,
+        k_branches=k_branches,
+        critic_effort=critic_effort,
+        force_critic=force_critic,
+    )
+    if spawn_res.is_error or not wait:
+        return spawn_res
+    jid = str((spawn_res.structured_content or {}).get("job_id") or "")
+    wait_res = await _wait_for_jobs_impl(
+        job_ids=[jid],
+        timeout_s=max(30, min(int(timeout_s), 3600)),
+        poll_interval_s=1.0,
+    )
+    final_ans = ((wait_res.get("results") or [{}])[0]).get("answer") or ""
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=f"Hyper-Think v2 `{jid}` finished.\n\n{final_ans[:8000]}")],
         structured_content=wait_res,
     )
 

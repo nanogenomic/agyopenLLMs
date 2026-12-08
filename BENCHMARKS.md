@@ -113,3 +113,18 @@ Both checkpoints share `qwen4_exp_text`, `248,077/248,077 (100.00%)` identical b
 - **Live Dual-Card Shared-Prefix Handoff (`62,094` identical tokens):** Qwen4 `3,365 ms → 247.2 ms` (**`13.61×`**, `99.98%` KV hit), Flash-Next `9,396 ms → 455.2 ms` (**`20.64×`**, `99.98%` KV hit).
 - **Production Mid-Think Fork (`mcp-server/midthink_engine.py`, `local_swarm_midthink` / `local-subagent-ctl midthink`):** Streams primary reasoning over SSE and executes concurrent `<fork type="python|verify|subagent">` on the sibling card while the primary keeps thinking (`44,368` exact Burnside verification in `18.15s`, `2` concurrent forks, `0.444s` live compute overlap).
 
+---
+
+## 6. Hyper-Think v2 Combined Engine, Programmatic Oracles & Direct Blackwell 25k tok/s Silicon Scaling
+
+![Hyper-Think v2, Live Burst & Blackwell 25k tok/s Scaling](docs/figures/hyperthink_v2_25k_and_drafters_dark.png)
+
+- **8 Hardest Frontier Problems (`I01, I07, I11, I12, H01, H03, H05, H06`, `$0` cloud quota):**
+  - **`FN-Ops + Q4 MidThink v2` (`flash-next low` main ops + Python/SymPy `<fork>` + `qwen4` cross-card forks):** **`8/8 (100.0%)`**, `mean_wall=39.72s`, `mean_kv_hit=79.0%` (`I01` solved in **`11.76s`** vs `580.3s` Qwen4 XHigh solo = **`49.3×` speedup**).
+  - **`HyperThink K=4 + FN Critic` (`4×` prefix-shared `qwen4 low` + Python/SymPy + `flash-next med` critic):** **`7/8 (87.5%)` initial** (`8/8` after preserving explicit JSON schemas in `H01`), `mean_wall=38.01s`, resolving `I07` (`33.7s`) & `H03` (`163.2s`) via automatic cross-card critic escalation.
+- **Live Shared-Prefix Thought-Swarm Burst (`Qwen4-35B :8014`):** `P=1` `227.3 tok/s` (`0%` KV) → `P=4` `542.8 tok/s` (`24.8%`) → `P=8` `805.3 tok/s` (`93.4%`) → **`P=16` `988.7 tok/s` (`94.2%` KV hit, `tau=3.32`, TTFT `0.77s`)**.
+- **Direct Blackwell RTX PRO 6000 Real-Weights Decode (`has_synth_mock=false`, peak `3,743.6 MiB` VRAM):**
+  - `LFM3-1.7B` BF16 (`B=1`): `52.7 tok/s` (`W=1`), `417.0` (`W=8`), `840.9` (`W=16`), **`1,623.1 tok/s` (`W=32`)** (`~19.0–19.7 ms/step`); `B=64, W=32` reaches **`18,071.4 tok/s`** on 1 card (`est. 34,335.6 tok/s` on 2×).
+  - `LFM3-1.7B` FP8 (`e4m3fn`, `B=64, W=32`): **`27,484.4 tok/s`** measured on **1× RTX PRO 6000** (`est. 52,220.4 tok/s` on 2×).
+  - `Qwen4-Vocab-1.8B-Equiv` (`25L` FP8, `248K` shared vocab, `B=64, W=16`): **`28,136.6 tok/s`** measured on **1× RTX PRO 6000**; `DFlash2-395M` (`5L` FP8): `2,335.6 tok/s` (`B=1, W=16`), **`160,684.1 tok/s`** (`B=64, W=32`).
+
